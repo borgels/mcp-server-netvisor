@@ -1,8 +1,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
 import {
+  CREATE_TOOL_ANNOTATIONS,
   READ_TOOL_ANNOTATIONS,
-  UNTRUSTED_CONTENT_NOTE,
   UNTRUSTED_RESULT_NOTE,
   WRITE_TOOL_ANNOTATIONS,
 } from '../netvisor/annotations.js';
@@ -10,16 +10,12 @@ import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } fr
 import { readOnlyClient, type UpstreamClient } from '../netvisor/client.js';
 import type { ActAs } from '../act-as.js';
 import { formatUnknownError, type SecretRedactor } from '../errors.js';
-import { getInvoice, invoiceOutputShape } from '../netvisor/invoices.js';
-import { createItem, createItems, getItem, itemPriceRow, PRICE_BATCH_CHUNK, setItemPrices } from '../netvisor/items.js';
 import type { FunctionId } from '../functions.js';
-import { batchChangedNothing, batchItems, batchOutputShape, batchSummary, type BatchOutcome } from '../batch.js';
+import { batchChangedNothing, batchSummary, type BatchOutcome } from '../batch.js';
+import { TOOL_TABLE } from './table.js';
 import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../netvisor/policy.js';
 
-const MAX_ID_LENGTH = 200;
-const idSchema = z.string().trim().min(1).max(MAX_ID_LENGTH);
-
-type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS;
+type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof CREATE_TOOL_ANNOTATIONS;
 
 /**
  * One upstream request a tool may make: `read` or `write`, the HTTP method
@@ -29,7 +25,7 @@ type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATI
  */
 export interface UpstreamOperation {
   access: 'read' | 'write';
-  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  method: 'GET' | 'POST';
   path: string;
 }
 
@@ -87,114 +83,21 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
    */
   functions: readonly FunctionId[];
   /**
+   * True for a change that moves money or sets a payment going (approving a purchase invoice for payment, a payment
+   * order). Published as `movesMoney` and `requiresConfirmation` in the gateway catalog. Whether a person confirms it
+   * is the host's decision; this server asks for no confirmation. No tool can choose or change who gets the money.
+   */
+  movesMoney?: boolean;
+  /** Cross-field checks the schema cannot express, run before anything is sent. Returns a refusal or undefined. */
+  check?: (input: Record<string, unknown>) => string | undefined;
+  /**
    * Read-only tools (readOnlyHint) receive a client view that refuses
    * non-GET requests, so a mis-annotated tool cannot write.
    */
   handler: (client: UpstreamClient, input: z.infer<z.ZodObject<S>>) => Promise<unknown>;
 }
 
-function defineTool<S extends z.ZodRawShape>(definition: Omit<ToolDefinition<S>, 'inputSchema' | 'outputSchema'>): ToolDefinition {
-  const description = definition.returnsUpstreamContent
-    ? `${definition.description} ${UNTRUSTED_CONTENT_NOTE}`
-    : definition.description;
-  return {
-    ...definition,
-    description,
-    inputSchema: z.strictObject(definition.inputShape),
-    ...(definition.outputShape ? { outputSchema: z.strictObject(definition.outputShape) } : {}),
-  } as unknown as ToolDefinition;
-}
-
-export const NETVISOR_TOOLS: ToolDefinition[] = [
-  defineTool({
-    name: 'netvisor_get_item',
-    title: 'Get Item (Netvisor)',
-    description: 'Fetch one item by id, optionally with its history.',
-    inputShape: {
-      itemId: idSchema.describe('Item id.'),
-      includeHistory: z.boolean().optional().describe('Also read the item history. A failed history read is reported in the result.'),
-    },
-    annotations: READ_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: true,
-    summary: 'Fetched item.',
-    upstream: [
-      { access: 'read', method: 'GET', path: '/items/{itemId}' },
-      { access: 'read', method: 'GET', path: '/items/{itemId}/history' },
-    ],
-    functions: [],
-    handler: async (client, input) => getItem(client, input),
-  }),
-  defineTool({
-    name: 'netvisor_get_invoice',
-    title: 'Get Invoice (Netvisor)',
-    description: 'Fetch one invoice by id: number, dates, currency and total, in a fixed form.',
-    inputShape: {
-      invoiceId: idSchema.describe('Invoice id.'),
-    },
-    outputShape: invoiceOutputShape,
-    annotations: READ_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: true,
-    summary: 'Fetched invoice.',
-    upstream: [{ access: 'read', method: 'GET', path: '/invoices/{invoiceId}' }],
-    functions: [],
-    handler: async (client, input) => getInvoice(client, input),
-  }),
-  defineTool({
-    name: 'netvisor_create_item',
-    title: 'Create Item (Netvisor)',
-    description:
-      'Create a new item. Requires write access on this instance; confirm with the user before creating.',
-    inputShape: {
-      name: z.string().trim().min(1).max(200).describe('Item name.'),
-      description: z.string().trim().max(2000).optional().describe('Optional description.'),
-    },
-    annotations: WRITE_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: true,
-    summary: 'Created item.',
-    upstream: [{ access: 'write', method: 'POST', path: '/items' }],
-    // Creating an item is none of the business functions (src/functions.ts).
-    functions: [],
-    handler: async (client, input) => createItem(client, input),
-  }),
-  defineTool({
-    name: 'netvisor_create_items',
-    title: 'Create Items (Netvisor)',
-    description:
-      'Create up to 200 items in one call. Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been created). Repeat only rows that failed. Requires write access on this instance; confirm with the user before creating.',
-    inputShape: {
-      items: batchItems(
-        z.strictObject({
-          name: z.string().trim().min(1).max(200).describe('Item name.'),
-          description: z.string().trim().max(2000).optional().describe('Optional description.'),
-        }),
-      ),
-    },
-    outputShape: batchOutputShape(),
-    annotations: WRITE_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: true,
-    summary: 'Created items.',
-    upstream: [{ access: 'write', method: 'POST', path: '/items' }],
-    batch: { maxItems: 200, itemLogFields: [] },
-    // Creating items is none of the business functions (src/functions.ts).
-    functions: [],
-    handler: async (client, input) => createItems(client, input),
-  }),
-  defineTool({
-    name: 'netvisor_set_item_prices',
-    title: 'Set Item Prices (Netvisor)',
-    description: `Set the price of up to 200 items in one call, through the API's batch endpoint (${PRICE_BATCH_CHUNK} rows per request). Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been changed). Repeat only rows that failed. Requires write access on this instance; confirm with the user before changing prices.`,
-    inputShape: { items: batchItems(itemPriceRow) },
-    outputShape: batchOutputShape(),
-    annotations: WRITE_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: true,
-    summary: 'Set item prices.',
-    upstream: [{ access: 'write', method: 'POST', path: '/items/batch' }],
-    batch: { maxItems: 200, itemLogFields: ['itemId', 'price'] },
-    // Setting prices is none of the business functions (src/functions.ts).
-    functions: [],
-    handler: async (client, input) => setItemPrices(client, input),
-  }),
-];
+export const NETVISOR_TOOLS: ToolDefinition[] = TOOL_TABLE;
 
 /** The answer of a batch tool, as its handler returns it (src/batch.ts). */
 export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcome | undefined {
@@ -302,6 +205,12 @@ export async function executeTool(
   const rows = tool.batch && Array.isArray(input.items) ? input.items.length : undefined;
   const target = rows === undefined ? auditTarget(input) : { ...auditTarget(input), items: rows };
   const { redactor } = client;
+
+  const refusal = tool.check?.(input);
+  if (refusal) {
+    await writeAuditEvent({ requestId, tool: tool.name, caller, action: 'rejected', target, reason: 'check failed' }, { redactor });
+    throw new Error(`Refused: ${refusal} Nothing was sent to Netvisor.`);
+  }
 
   const policy = checkToolPolicy(tool.name, tool.annotations.readOnlyHint);
   const inputPolicy = policy.allowed ? checkInputPolicy(tool.name, input) : policy;

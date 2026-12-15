@@ -155,12 +155,34 @@ export interface GatewayToolCatalogEntry {
    * (`broad`), false unless a tool declares it.
    */
   readonly broad: boolean;
+  /**
+   * True for a change that moves money or sets a payment going: approving a purchase invoice for payment. No tool,
+   * money or not, can choose or change who gets the money.
+   */
+  readonly movesMoney: boolean;
+  /**
+   * The same as movesMoney, under the name hosts built from the server template read. Whether a person confirms a
+   * change is the host's decision; this server asks for no confirmation.
+   */
+  readonly requiresConfirmation: boolean;
 }
 
-export interface NetvisorGatewayOptions extends Omit<NetvisorClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv'> {
-  /** API key of this instance. Required; never read from the environment. */
-  apiKey: string;
-  /** API base URL of this instance. Required; never read from the environment. */
+export interface NetvisorGatewayOptions
+  extends Omit<
+    NetvisorClientOptions,
+    'partnerId' | 'partnerKey' | 'customerId' | 'customerKey' | 'organisationId' | 'baseUrl' | 'credentialEnv'
+  > {
+  /** The software partner's id. Required; never read from the environment. */
+  partnerId: string;
+  /** The software partner's key. Required; a secret. */
+  partnerKey: string;
+  /** The company's API id, made by a user in Netvisor. Required. */
+  customerId: string;
+  /** The company's API key. Required; a secret. */
+  customerKey: string;
+  /** The company's Business ID (Y-tunnus): the company every request acts on. Required. */
+  organisationId: string;
+  /** https://integration.netvisor.fi (production) or https://isvapi.netvisor.fi (test). Required. */
   baseUrl: string;
   /**
    * Instance policy from the host. When given, the instance reads no policy
@@ -241,6 +263,8 @@ export const netvisorToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreez
     ...toGatewayDefinition(tool),
     upstream: tool.upstream.map(operation => ({ ...operation })),
     broad: tool.broad === true,
+    movesMoney: tool.movesMoney === true,
+    requiresConfirmation: tool.movesMoney === true,
   })),
 );
 
@@ -256,7 +280,10 @@ export interface GatewayServerInfo {
 
 export const netvisorServerInfo: GatewayServerInfo = Object.freeze({ functionsVersion: FUNCTIONS_VERSION, vendorApi: null });
 
-function requiredCredential(options: NetvisorGatewayOptions, name: 'apiKey' | 'baseUrl'): string {
+type CredentialName = 'partnerId' | 'partnerKey' | 'customerId' | 'customerKey' | 'organisationId' | 'baseUrl';
+const KEY_NAMES: readonly CredentialName[] = ['partnerKey', 'customerKey'];
+
+function requiredCredential(options: NetvisorGatewayOptions, name: CredentialName): string {
   const value: unknown = (options as Partial<NetvisorGatewayOptions> | undefined)?.[name];
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ConfigError(
@@ -264,60 +291,64 @@ function requiredCredential(options: NetvisorGatewayOptions, name: 'apiKey' | 'b
     );
   }
   // Key admission (src/key-admission.ts): printable ASCII of 16 characters or more, sharing no piece with any text of
-  // ours. Checked before anything is built from the key; the refusal is a fixed text that holds no piece of it.
-  if (name === 'apiKey' && !admitsKey(value.trim())) {
+  // ours. Checked before anything is built from a key; the refusal is a fixed text that holds no piece of it.
+  if (KEY_NAMES.includes(name) && !admitsKey(value.trim())) {
     throw new ConfigError(keyRefusedText(value.trim()));
   }
   return value.trim();
 }
 
 /**
- * Create one gateway instance. `apiKey` and `baseUrl` are required and
- * are the only credentials the instance uses; a missing value fails here.
+ * Create one gateway instance for one company. All six connection values are required and are the only credentials
+ * the instance uses; a missing value fails here. Both keys are admitted and guarded as secrets.
  */
 export function createNetvisorGateway(options: NetvisorGatewayOptions) {
-  let apiKey: string | undefined;
+  const keys: string[] = [];
   let guard: Redactor | undefined;
   // What the host gave, admitted or not: every error is masked against it.
-  const given: unknown = (options as Partial<NetvisorGatewayOptions> | undefined)?.apiKey;
-  const secrets = typeof given === 'string' ? [given, given.trim()] : [];
+  const given = KEY_NAMES.map(name => (options as Partial<NetvisorGatewayOptions> | undefined)?.[name]).filter(
+    (v): v is string => typeof v === 'string',
+  );
+  const secrets = given.flatMap(v => [v, v.trim()]);
+  const refused = () => keyRefusedText(keys.join(' '));
   try {
-    // Admission first, before a redactor is built from the key.
-    apiKey = requiredCredential(options, 'apiKey');
-    // Our own fixed texts, the tool list and a construction error are checked by piece (forRecords): none of them
-    // holds text from a caller or from the system.
-    guard = new SecretRedactor().addSecret(apiKey).forRecords;
-    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of the key.
+    // Admission first, before a redactor is built from a key.
+    for (const name of KEY_NAMES) keys.push(requiredCredential(options, name));
+    const redactor = new SecretRedactor();
+    for (const key of keys) redactor.addSecret(key);
+    guard = redactor.forRecords;
     if (leaksSecret(fixedOutputs(), guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+      throw new ConfigError(refused());
     }
-    const gateway = buildGateway(options, apiKey);
-    // The tool list leaves the gateway as it is: a key that shares a piece with it is refused.
+    const gateway = buildGateway(options);
     if (leaksSecret(gateway.tools, guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+      throw new ConfigError(refused());
     }
     return gateway;
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
     let message = raw;
-    if (guard && apiKey !== undefined) {
-      // Redacted, then checked whole as the very last step: a message that still holds a piece of the key becomes
-      // the fixed refusal.
+    if (guard && keys.length) {
       message = guard.redact(raw);
-      if (leaksSecret(message, guard)) message = keyRefusedText(apiKey);
+      if (leaksSecret(message, guard)) message = refused();
     }
-    // A fresh error in final form (src/key-admission.ts, sealedError): no cause, a stack without frames, and name,
-    // message and stack masked against the key. Then the sink check on the finished object.
     const final = sealedError(error instanceof ConfigError ? new ConfigError(message) : new Error(message), ...secrets);
-    if (guard && apiKey !== undefined && leaksSecret(final, guard)) {
-      throw sealedError(new ConfigError(keyRefusedText(apiKey)), ...secrets);
+    if (guard && keys.length && leaksSecret(final, guard)) {
+      throw sealedError(new ConfigError(refused()), ...secrets);
     }
     throw final;
   }
 }
 
-function buildGateway(options: NetvisorGatewayOptions, apiKey: string) {
-  const baseUrl = requiredCredential(options, 'baseUrl');
+function buildGateway(options: NetvisorGatewayOptions) {
+  const credentials = {
+    partnerId: requiredCredential(options, 'partnerId'),
+    partnerKey: requiredCredential(options, 'partnerKey'),
+    customerId: requiredCredential(options, 'customerId'),
+    customerKey: requiredCredential(options, 'customerKey'),
+    organisationId: requiredCredential(options, 'organisationId'),
+    baseUrl: requiredCredential(options, 'baseUrl'),
+  };
   const { policy: hostPolicy, ...clientOptions } = options;
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, NETVISOR_TOOLS.map(tool => tool.name));
@@ -328,8 +359,7 @@ function buildGateway(options: NetvisorGatewayOptions, apiKey: string) {
   }
   const client = new NetvisorClient({
     ...clientOptions,
-    apiKey,
-    baseUrl,
+    ...credentials,
     credentialEnv: {},
     // Under a host's policy nothing is read from the environment, this switch included.
     ...(policy ? { allowCustomBaseUrl: clientOptions.allowCustomBaseUrl ?? false } : {}),
@@ -359,8 +389,15 @@ function buildGateway(options: NetvisorGatewayOptions, apiKey: string) {
       } catch {
         invalid = true;
       }
+      // Netvisor's API identifiers belong to one user and cannot act for another: a call asked to run as a person is
+      // refused rather than run as the key's own user.
+      const notPermitted = !invalid && actAs !== undefined;
       return underPolicy(() =>
-        (invalid ? Promise.resolve(actAsRefused('invalid')) : runCall(toolName, input, context)).then(
+        (invalid
+          ? Promise.resolve(actAsRefused('invalid'))
+          : notPermitted
+            ? Promise.resolve(actAsRefused('not_permitted'))
+            : runCall(toolName, input, context)).then(
           // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
           // last step: a result that still holds the whole key anywhere, outer fields included, is withheld whole.
           result => {

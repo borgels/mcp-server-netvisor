@@ -1,3 +1,4 @@
+import { CREDS } from './helpers.js';
 import { spawn } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import { type AddressInfo, connect, createServer as createNetServer } from 'node:net';
@@ -50,8 +51,9 @@ const mcpHeaders = {
 
 function fakeMcpServer() {
   const client = new NetvisorClient({
-    apiKey: 'test',
-    baseUrl: 'https://api.vendor.test',
+    ...CREDS,
+    baseUrl: 'https://integration.netvisor.fi',
+    credentialEnv: {},
     fetchImpl: async () => {
       throw new Error('network access is not allowed in tests');
     },

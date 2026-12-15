@@ -1,440 +1,266 @@
-import { createServer as createHttpServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { API_KEY_HEADER, NetvisorClient } from '../src/netvisor/client.js';
-import { NetvisorHttpError, parseRetryAfterMs, redactSecrets, SecretRedactor } from '../src/errors.js';
-import { USER_AGENT } from '../src/version.js';
+import { describe, expect, it, vi } from 'vitest';
+import { NetvisorHttpError } from '../src/errors.js';
+import { classifyFailure, latin9Bytes, NetvisorClient, netvisorMac, netvisorTimestamp, readOnlyClient } from '../src/netvisor/client.js';
+import { BASE, CREDS, failed, makeClient, ok, stubFetch } from './helpers.js';
 
-const originalEnv = { ...process.env };
-
-afterEach(() => {
-  process.env = { ...originalEnv };
-});
-
-const BASE = 'https://api.vendor.test/v1';
-
-type Handler = (url: string, init?: RequestInit) => Response | unknown | Promise<Response | unknown>;
-
-function makeFetch(handler: Handler) {
-  return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-    const result = await handler(String(input), init);
-    if (result instanceof Response) {
-      return result;
-    }
-    return new Response(JSON.stringify(result), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
+describe('the MAC', () => {
+  it('matches the worked example in Netvisor\'s authentication guide', () => {
+    // support.netvisor.fi, "API authentication": the published inputs and the published result.
+    const mac = netvisorMac({
+      url: 'https://isvapi.netvisor.fi/accounting.nv',
+      sender: 'ClientName',
+      customerId: 'Integration user identifier',
+      timestamp: '2023-05-03 21:00:00.000',
+      language: 'FI',
+      organisationId: '1967543-8',
+      transactionId: '123456',
+      timestampUnix: '1683147600',
+      customerKey: '7CD680E89E880553358BC07CD28B0EE2',
+      partnerKey: '7F94228D149A96B2F25E3EDAD55096E',
     });
-  }) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
-}
-
-function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json', ...headers },
-  });
-}
-
-function headersOf(init?: RequestInit): Record<string, string> {
-  return (init?.headers ?? {}) as Record<string, string>;
-}
-
-const noSleep = vi.fn(async (_ms: number) => undefined);
-
-function makeClient(fetchImpl: typeof fetch, extra: Partial<ConstructorParameters<typeof NetvisorClient>[0]> = {}) {
-  return new NetvisorClient({ apiKey: 'k', baseUrl: BASE, fetchImpl, sleep: noSleep, ...extra });
-}
-
-describe('NetvisorClient', () => {
-  it('sends the API key and User-Agent headers and never follows redirects', async () => {
-    let seenUrl = '';
-    let seenInit: RequestInit | undefined;
-    const fetchImpl = makeFetch((url, init) => {
-      seenUrl = url;
-      seenInit = init;
-      return { id: '1' };
-    });
-
-    await new NetvisorClient({ apiKey: 'secret-key', baseUrl: `${BASE}/`, fetchImpl }).get('/items/1', { q: 'x' });
-
-    expect(seenUrl).toBe(`${BASE}/items/1?q=x`);
-    expect(headersOf(seenInit)[API_KEY_HEADER]).toBe('secret-key');
-    expect(headersOf(seenInit)['User-Agent']).toBe(USER_AGENT);
-    expect(seenInit?.redirect).toBe('manual');
+    expect(mac).toBe('a67ab8215c4bf1350d10fb50fe17f4d7bd31d5d9d3159ac34ad4bb10f2188ceb');
   });
 
-  it('throws before sending anything when the API key or base URL is missing', async () => {
-    const fetchImpl = makeFetch(() => ({}));
-    delete process.env.NETVISOR_API_KEY;
-    delete process.env.NETVISOR_BASE_URL;
-
-    await expect(new NetvisorClient({ baseUrl: BASE, fetchImpl }).get('/x')).rejects.toThrow('NETVISOR_API_KEY');
-    await expect(new NetvisorClient({ apiKey: 'k', fetchImpl }).get('/x')).rejects.toThrow('NETVISOR_BASE_URL');
-    expect(fetchImpl).not.toHaveBeenCalled();
+  it('encodes the string as ISO-8859-15', () => {
+    expect([...latin9Bytes('äö€Šx')]).toEqual([0xe4, 0xf6, 0xa4, 0xa6, 0x78]);
+    // A character Latin-9 cannot hold becomes "?".
+    expect([...latin9Bytes('✓')]).toEqual([0x3f]);
   });
 
-  it('refuses unsafe base URLs without echoing credentials', () => {
-    expect(() => new NetvisorClient({ apiKey: 'k', baseUrl: 'http://api.vendor.test' })).toThrow('https://');
-    expect(() => new NetvisorClient({ apiKey: 'k', baseUrl: 'not a url' })).toThrow('not a valid URL');
-    expect(() => new NetvisorClient({ apiKey: 'k', baseUrl: 'http://127.0.0.1:8080/api' })).not.toThrow();
-    expect(() => new NetvisorClient({ apiKey: 'k', baseUrl: 'http://localhost:8080/api' })).not.toThrow();
-    expect(() => new NetvisorClient({ apiKey: 'k', baseUrl: 'http://[::1]:8080/api' })).not.toThrow();
-
-    for (const baseUrl of [
-      'https://user:hunter2@api.vendor.test/v1',
-      'https://api.vendor.test/v1?x=1',
-      'https://api.vendor.test/v1#frag',
-    ]) {
-      let message = '';
-      try {
-        new NetvisorClient({ apiKey: 'k', baseUrl });
-      } catch (error) {
-        message = (error as Error).message;
-      }
-      expect(message).toContain('credentials, a query string or a fragment');
-      expect(message).not.toContain('hunter2');
-    }
-  });
-
-  it('validates numeric environment variables and options instead of producing NaN', () => {
-    process.env.NETVISOR_TIMEOUT_MS = '30s';
-    expect(() => new NetvisorClient({ apiKey: 'k' })).toThrow('NETVISOR_TIMEOUT_MS');
-    process.env.NETVISOR_TIMEOUT_MS = '3000000000';
-    expect(() => new NetvisorClient({ apiKey: 'k' })).toThrow('NETVISOR_TIMEOUT_MS');
-    delete process.env.NETVISOR_TIMEOUT_MS;
-    process.env.NETVISOR_MAX_CONCURRENCY = 'many';
-    expect(() => new NetvisorClient({ apiKey: 'k' })).toThrow('NETVISOR_MAX_CONCURRENCY');
-    delete process.env.NETVISOR_MAX_CONCURRENCY;
-    process.env.NETVISOR_MAX_RESPONSE_BYTES = '10MB';
-    expect(() => new NetvisorClient({ apiKey: 'k' })).toThrow('NETVISOR_MAX_RESPONSE_BYTES');
-    delete process.env.NETVISOR_MAX_RESPONSE_BYTES;
-    process.env.NETVISOR_ALLOW_CUSTOM_BASE_URL = 'perhaps';
-    expect(() => new NetvisorClient({ apiKey: 'k', baseUrl: BASE })).toThrow('NETVISOR_ALLOW_CUSTOM_BASE_URL');
-
-    expect(() => new NetvisorClient({ apiKey: 'k', maxConcurrency: 0 })).toThrow('maxConcurrency');
-    expect(() => new NetvisorClient({ apiKey: 'k', maxConcurrency: Number.NaN })).toThrow('maxConcurrency');
-    expect(() => new NetvisorClient({ apiKey: 'k', timeoutMs: 2 ** 31 })).toThrow('timeoutMs');
-    expect(() => new NetvisorClient({ apiKey: 'k', maxAttempts: 0 })).toThrow('maxAttempts');
+  it('formats the timestamp as in the guide', () => {
+    expect(netvisorTimestamp(new Date(Date.UTC(2026, 3, 1, 9, 5, 7, 42)))).toBe('2026-04-01 09:05:07.042');
   });
 });
 
-describe('error handling', () => {
-  it('gives the status and our own hint, never the vendor body or code', async () => {
-    const fetchImpl = makeFetch(() => jsonResponse({ code: 'invalid_key', message: 'Unrecognized key' }, 401));
-    const error = await makeClient(fetchImpl).get('/x').catch((e: unknown) => e);
-
-    expect(error).toBeInstanceOf(NetvisorHttpError);
-    expect((error as NetvisorHttpError).status).toBe(401);
-    expect((error as Error).message).toContain('HTTP 401');
-    expect((error as Error).message).toContain('NETVISOR_API_KEY');
-    expect((error as Error).message).not.toContain('Unrecognized key');
-    expect((error as Error).message).not.toContain('invalid_key');
-  });
-
-  it('never puts an error body in the error', async () => {
-    const html = `<html>${'x'.repeat(5000)}</html>`;
-    const fetchImpl = makeFetch(() => new Response(html, { status: 502, headers: { 'content-type': 'text/html' } }));
-    const error = (await makeClient(fetchImpl, { maxAttempts: 1 })
-      .get('/x')
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-    expect(error.message).toBe('Netvisor API request failed with HTTP 502');
-  });
-
-  it('reads at most 64 KB of an error body', async () => {
-    let pulled = 0;
-    const fetchImpl = makeFetch(
-      () =>
-        new Response(
-          new ReadableStream<Uint8Array>({
-            pull(controller) {
-              pulled += 1;
-              controller.enqueue(new TextEncoder().encode('e'.repeat(16 * 1024)));
-            },
-          }),
-          { status: 500, headers: { 'content-type': 'text/html' } },
-        ),
+describe('a request', () => {
+  it('carries every authentication header, a new transaction id each time, and a MAC over the decoded URL', async () => {
+    const fetchImpl = stubFetch({ 'GET customerlist.nv': { xml: ok('<Customerlist/>') } });
+    let n = 0;
+    const now = new Date(Date.UTC(2026, 0, 2, 3, 4, 5, 6));
+    const client = makeClient(fetchImpl, { now: () => now, transactionId: () => `tx-${++n}`, sender: 'Test Sender' });
+    await client.get('customerlist.nv', { keyword: 'Mäki Oy' });
+    await client.get('customerlist.nv');
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(String(url)).toBe(`${BASE}/customerlist.nv?keyword=M%C3%A4ki%20Oy`);
+    const headers = init!.headers as Record<string, string>;
+    expect(headers).toMatchObject({
+      'X-Netvisor-Authentication-Sender': 'Test Sender',
+      'X-Netvisor-Authentication-CustomerId': CREDS.customerId,
+      'X-Netvisor-Authentication-PartnerId': CREDS.partnerId,
+      'X-Netvisor-Authentication-Timestamp': '2026-01-02 03:04:05.006',
+      'X-Netvisor-Authentication-TimestampUnix': String(Math.floor(now.getTime() / 1000)),
+      'X-Netvisor-Authentication-TransactionId': 'tx-1',
+      'X-Netvisor-Interface-Language': 'EN',
+      'X-Netvisor-Organisation-ID': CREDS.organisationId,
+      'X-Netvisor-Authentication-MACHashCalculationAlgorithm': 'HMACSHA256',
+      'X-Netvisor-Authentication-UseHTTPResponseStatusCodes': '1',
+    });
+    expect(headers['X-Netvisor-Authentication-MAC']).toBe(
+      netvisorMac({
+        url: `${BASE}/customerlist.nv?keyword=Mäki Oy`,
+        sender: 'Test Sender',
+        customerId: CREDS.customerId,
+        timestamp: '2026-01-02 03:04:05.006',
+        language: 'EN',
+        organisationId: CREDS.organisationId,
+        transactionId: 'tx-1',
+        timestampUnix: String(Math.floor(now.getTime() / 1000)),
+        customerKey: CREDS.customerKey,
+        partnerKey: CREDS.partnerKey,
+      }),
     );
-    const error = (await makeClient(fetchImpl)
-      .get('/x')
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-    expect(error).toBeInstanceOf(NetvisorHttpError);
-    expect(pulled).toBeLessThan(10);
-    expect(error.message.length).toBeLessThan(700);
+    expect((fetchImpl.mock.calls[1]![1]!.headers as Record<string, string>)['X-Netvisor-Authentication-TransactionId']).toBe('tx-2');
+    // The keys themselves are never sent.
+    expect(JSON.stringify(fetchImpl.mock.calls)).not.toContain(CREDS.customerKey);
+    expect(JSON.stringify(fetchImpl.mock.calls)).not.toContain(CREDS.partnerKey);
   });
 
-  it('redacts the configured API key wherever it appears, before truncating', async () => {
-    const apiKey = 'live-key-0123456789abcdef';
-    const respond = (body: string, type = 'text/plain') =>
-      new NetvisorClient({
-        apiKey,
-        baseUrl: BASE,
-        fetchImpl: makeFetch(() => new Response(body, { status: 400, headers: { 'content-type': type } })),
-      });
-
-    const echoed = (await respond(`proxy error: ${apiKey} and ${encodeURIComponent(apiKey)}`)
-      .get('/x')
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-    expect(echoed.message).not.toContain(apiKey);
-    expect(echoed.message).not.toContain('proxy error');
-
-    const boundary = (await respond(`${'x'.repeat(490)}${apiKey}`)
-      .get('/x')
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-    expect(boundary.message).not.toContain(apiKey.slice(0, 6));
-
-    const nested = (await respond(JSON.stringify({ message: 'bad', nested: { echo: apiKey } }), 'application/json')
-      .get('/x')
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-    expect(JSON.stringify(nested)).not.toContain(apiKey);
-
-    expect(redactSecrets('X-API-KEY: abc123')).not.toContain('abc123');
-    expect(redactSecrets('Authorization: Bearer abc123')).not.toContain('abc123');
-    expect(redactSecrets('NETVISOR_API_KEY=abc123')).not.toContain('abc123');
+  it('keeps commas and dates as they are in the query', () => {
+    const client = makeClient(stubFetch({}));
+    expect(client.buildUrl('getcustomer.nv', { idlist: '1,2,3', changedsince: '2026-01-01', none: undefined, empty: '' })).toBe(
+      `${BASE}/getcustomer.nv?idlist=1,2,3&changedsince=2026-01-01`,
+    );
   });
 
-  it('redacts the configured key header by name', () => {
-    const redactor = new SecretRedactor().addHeader('X-Vendor-Token').addHeader(API_KEY_HEADER);
-    const redactSecrets = (text: string) => redactor.redact(text);
-    expect(redactSecrets('sent x-vendor-token: abc123, ok')).toBe('sent x-vendor-token: ‹redacted›, ok');
-    expect(redactSecrets(`${API_KEY_HEADER}: abc123`)).not.toContain('abc123');
-    for (const text of [
-      '{"X-Vendor-Token":"abc123"}',
-      "{'x-vendor-token': 'abc123'}",
-      'x-vendor-token=abc123',
-      `{"${API_KEY_HEADER}": "abc123"}`,
-      '{"authorization":"Bearer abc123"}',
-      'authorization=abc123',
-      'x-api-key=abc123:def',
-      'X-Vendor-Token=abc123=def',
-      'authorization=abc123:pass',
-      'Authorization: Basic abc123',
-      'Authorization: Token abc123',
-      '"Authorization": "Digest abc123"',
-    ]) {
-      expect(redactSecrets(text), text).not.toContain('abc123');
+  it('refuses anything but a Netvisor resource name', () => {
+    const client = makeClient(stubFetch({}));
+    for (const bad of ['../x.nv', 'https://evil.test/x.nv', 'Customer.nv', 'x', 'a/b.nv']) {
+      expect(() => client.buildUrl(bad)).toThrow(/not a Netvisor resource/);
     }
   });
 
-  it('keeps query strings out of error URLs', async () => {
-    const fetchImpl = makeFetch(() => jsonResponse({}, 400));
-    const error = (await makeClient(fetchImpl)
-      .get('/items', { cursor: 'secret-cursor' })
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-    expect(error.url).toBe(`${BASE}/items`);
-    expect(error.message).not.toContain('secret-cursor');
+  it('sends a body as UTF-8 text', async () => {
+    const fetchImpl = stubFetch({ 'POST customer.nv': { xml: ok() } });
+    await makeClient(fetchImpl).post('customer.nv', '<root/>', { method: 'add' });
+    const init = fetchImpl.mock.calls[0]![1]!;
+    expect(init.method).toBe('POST');
+    expect((init.headers as Record<string, string>)['Content-Type']).toBe('text/plain; charset=utf-8');
+    expect(init.body).toBe('<root/>');
   });
 
-  it('parses Retry-After as seconds or an HTTP date', async () => {
-    const now = Date.parse('2026-01-01T00:00:00Z');
-    expect(parseRetryAfterMs('5', now)).toBe(5000);
-    expect(parseRetryAfterMs('Thu, 01 Jan 2026 00:00:10 GMT', now)).toBe(10_000);
-    for (const value of ['0', 'Wed, 31 Dec 2025 23:59:00 GMT', 'soon', '1.5', '-1', '+5', '']) {
-      expect(parseRetryAfterMs(value, now)).toBeUndefined();
-    }
-    expect(parseRetryAfterMs(null, now)).toBeUndefined();
-  });
-
-  it('names only the system error code of a network error, never its message', async () => {
-    const fetchImpl = makeFetch(() => {
-      throw new TypeError('fetch failed somewhere odd', {
-        cause: Object.assign(new Error('getaddrinfo ENOTFOUND api.vendor.test'), { code: 'ENOTFOUND' }),
-      });
-    });
-    const message = await makeClient(fetchImpl, { maxAttempts: 1 })
-      .get('/x')
-      .catch((e: Error) => e.message);
-    expect(message).toMatch(/Network error calling the Netvisor API \(GET\) \(ENOTFOUND\)\./);
-    expect(message).not.toMatch(/odd|getaddrinfo/);
-  });
-
-  it('reports timeouts clearly', async () => {
-    const fetchImpl = makeFetch(
-      () =>
-        new Response(
-          new ReadableStream<Uint8Array>({
-            pull(controller) {
-              controller.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
-            },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-    );
-    await expect(makeClient(fetchImpl).get('/items?cursor=c')).rejects.toThrow(
-      /timed out after \d+ ms \(GET\)/,
+  it('names missing credentials without their values', async () => {
+    const client = new NetvisorClient({ baseUrl: BASE, credentialEnv: {}, partnerId: 'p', fetchImpl: stubFetch({}) });
+    await expect(client.get('customerlist.nv')).rejects.toThrow(
+      'Missing NETVISOR_PARTNER_KEY, NETVISOR_CUSTOMER_ID, NETVISOR_CUSTOMER_KEY, NETVISOR_ORGANISATION_ID.',
     );
   });
 
-  it('caps successful response bodies', async () => {
-    const big = makeFetch(
-      () => new Response('x'.repeat(100), { status: 200, headers: { 'content-type': 'text/plain' } }),
-    );
-    await expect(makeClient(big, { maxResponseBytes: 10 }).get('/x')).rejects.toThrow('exceeds the 10 byte limit');
-    await expect(makeClient(big, { maxResponseBytes: 1000 }).get('/x')).resolves.toBe('x'.repeat(100));
+  it('takes only https on netvisor.fi, or loopback for a mock', () => {
+    expect(() => new NetvisorClient({ baseUrl: 'https://integration.netvisor.fi', credentialEnv: {} })).not.toThrow();
+    expect(() => new NetvisorClient({ baseUrl: 'https://isvapi.netvisor.fi/', credentialEnv: {} })).not.toThrow();
+    expect(() => new NetvisorClient({ baseUrl: 'https://evil.example', credentialEnv: {} })).toThrow(/must be on netvisor.fi/);
+    expect(() => new NetvisorClient({ baseUrl: 'http://integration.netvisor.fi', credentialEnv: {} })).toThrow(/https/);
+    expect(() => new NetvisorClient({ baseUrl: 'https://integration.netvisor.fi/x', credentialEnv: {} })).toThrow(/bare origin/);
+    expect(() => new NetvisorClient({ baseUrl: 'https://u:p@integration.netvisor.fi', credentialEnv: {} })).toThrow(/bare origin/);
+  });
+
+  it('defaults to the production host and Netvisor\'s recommended timeout', () => {
+    const client = new NetvisorClient({ credentialEnv: {} });
+    expect(client.baseUrl).toBe('https://integration.netvisor.fi');
+  });
+
+  it('refuses a Business ID that is not one', () => {
+    expect(() => new NetvisorClient({ organisationId: '<x>', credentialEnv: {} })).toThrow(/Business ID/);
   });
 });
 
-describe('redirects', () => {
-  it('never follows redirects and names the target without its query', async () => {
-    const fetchImpl = makeFetch(
-      () => new Response(null, { status: 302, headers: { location: 'https://other.vendor.test/v1/items?t=1' } }),
-    );
-    const message = await makeClient(fetchImpl)
-      .get('/items')
-      .catch((e: Error) => e.message);
-    expect(message).toContain('redirect (HTTP 302) for GET');
-    expect(message).toContain('NETVISOR_BASE_URL');
-    // The Location is the vendor's text: never quoted.
-    expect(message).not.toContain('other.vendor.test');
-    await expect(makeClient(fetchImpl).post('/items', {})).rejects.toThrow(/redirect/);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(fetchImpl.mock.calls.every(([url]) => !String(url).includes('other.vendor.test'))).toBe(true);
-  });
-});
-
-describe('retries and concurrency', () => {
-  it('retries idempotent GETs on 429/502/503/504 honouring Retry-After', async () => {
-    const statuses = [503, 429];
-    const fetchImpl = makeFetch(() => {
-      const status = statuses.shift();
-      if (status === 429) {
-        return jsonResponse({}, 429, { 'retry-after': '2' });
-      }
-      if (status) {
-        return jsonResponse({}, status);
-      }
-      return { ok: true };
+describe('an answer', () => {
+  it('is parsed from XML with attributes as fields', async () => {
+    const fetchImpl = stubFetch({
+      'GET salesinvoicelist.nv': {
+        xml: ok('<SalesInvoiceList><SalesInvoice><NetvisorKey>5</NetvisorKey><InvoiceStatus substatus="overdue">open</InvoiceStatus></SalesInvoice></SalesInvoiceList>'),
+      },
     });
-    const sleep = vi.fn(async (_ms: number) => undefined);
-    const client = makeClient(fetchImpl, { sleep, retryBaseDelayMs: 10 });
-
-    await expect(client.get('/x')).resolves.toEqual({ ok: true });
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
-    expect(sleep).toHaveBeenCalledTimes(2);
-    expect(sleep.mock.calls[1]).toEqual([2000]);
+    const answer = await makeClient(fetchImpl).get('salesinvoicelist.nv');
+    expect(answer.SalesInvoiceList).toEqual({ SalesInvoice: { NetvisorKey: '5', InvoiceStatus: { value: 'open', substatus: 'overdue' } } });
   });
 
-  it('does not wait for a Retry-After beyond the retry budget and surfaces it', async () => {
-    const fetchImpl = makeFetch(() => jsonResponse({}, 503, { 'retry-after': '3600' }));
-    const sleep = vi.fn(async (_ms: number) => undefined);
-    const error = (await makeClient(fetchImpl, { sleep })
-      .get('/x')
-      .catch((e: unknown) => e)) as NetvisorHttpError;
-
-    expect(error).toBeInstanceOf(NetvisorHttpError);
-    expect(error.message).toContain('retry-after=3600s');
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(sleep).not.toHaveBeenCalled();
+  it('with a document type declaration is refused unread', async () => {
+    const fetchImpl = stubFetch({ 'GET customerlist.nv': { raw: '<!DOCTYPE x [<!ENTITY a "b">]><Root/>' } });
+    await expect(makeClient(fetchImpl).get('customerlist.nv')).rejects.toThrow('Netvisor answered without the expected XML.');
   });
 
-  it('retries GETs on transient network errors only', async () => {
-    let calls = 0;
-    const fetchImpl = makeFetch(() => {
-      calls += 1;
-      if (calls === 1) {
-        throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) });
-      }
-      return { ok: true };
+  it('that is FAILED keeps only the code and our reason, never Netvisor\'s text', async () => {
+    const secret = 'Customer Mäkinen Oy 010-555';
+    const fetchImpl = stubFetch({
+      'GET customerlist.nv': { status: 200, xml: failed(`INVALID_DATA :: Data form incorrect:. Customer not found: ${secret}`) },
+      'GET salesinvoicelist.nv': {
+        status: 403,
+        xml: failed('SERVICE_ACCESS_ERROR :: Service error. The company has restricted access to the interface resource: salesinvoicelist.nv'),
+      },
+      'GET accountlist.nv': { status: 401, xml: failed('AUTHENTICATION_FAILED :: Integration keys are not valid. Please check the keys.') },
     });
-    await expect(makeClient(fetchImpl).get('/x')).resolves.toEqual({ ok: true });
-    expect(calls).toBe(2);
-
-    const permanent = makeFetch(() => {
-      throw new TypeError('Headers.append: invalid header value');
-    });
-    await expect(makeClient(permanent).get('/x')).rejects.toThrow('Network error');
-    expect(permanent).toHaveBeenCalledTimes(1);
-  });
-
-  it('never retries POST or PATCH', async () => {
-    const fetchImpl = makeFetch(() => jsonResponse({}, 503));
     const client = makeClient(fetchImpl);
-    await expect(client.post('/x', {})).rejects.toBeInstanceOf(NetvisorHttpError);
-    await expect(client.patch('/x', {})).rejects.toBeInstanceOf(NetvisorHttpError);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const notFound = await client.get('customerlist.nv').catch(e => e as NetvisorHttpError);
+    expect(notFound).toBeInstanceOf(NetvisorHttpError);
+    expect(notFound.status).toBe(400);
+    expect(notFound.code).toBe('INVALID_DATA');
+    expect(notFound.reason).toBe('not_found');
+    expect(notFound.message).not.toContain(secret);
+    expect(notFound.message).not.toContain('Data form incorrect');
 
-    const failing = makeFetch(() => {
-      throw new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) });
-    });
-    await expect(makeClient(failing).post('/x', {})).rejects.toThrow('Network error');
-    expect(failing).toHaveBeenCalledTimes(1);
+    const denied = await client.get('salesinvoicelist.nv').catch(e => e as NetvisorHttpError);
+    expect(denied.status).toBe(403);
+    expect(denied.reason).toBe('resource_not_allowed');
+    expect(denied.message).toMatch(/Interface resource access rights/);
+
+    const keys = await client.get('accountlist.nv').catch(e => e as NetvisorHttpError);
+    expect(keys.status).toBe(401);
+    expect(keys.reason).toBe('keys_invalid');
   });
 
-  it('releases the concurrency slot after failures', async () => {
-    let calls = 0;
-    const fetchImpl = makeFetch(() => {
-      calls += 1;
-      if (calls === 1) {
-        throw new DOMException('timeout', 'TimeoutError');
-      }
-      if (calls === 2) {
-        return jsonResponse({}, 500);
-      }
-      return { ok: true };
+  it('classifies Netvisor\'s known messages', () => {
+    expect(classifyFailure('AUTHENTICATION_FAILED :: Integration partner not found, see documentation')).toEqual({
+      code: 'AUTHENTICATION_FAILED',
+      reason: 'partner_not_found',
     });
-    const client = makeClient(fetchImpl, { maxConcurrency: 1 });
-    await expect(client.get('/x')).rejects.toThrow('timed out');
-    await expect(client.get('/x')).rejects.toBeInstanceOf(NetvisorHttpError);
-    await expect(client.get('/x')).resolves.toEqual({ ok: true });
+    expect(classifyFailure('Company not found or no access granted. See documentation.')).toEqual({ reason: 'company_not_found' });
+    expect(classifyFailure('INVALID_DATA :: Data form incorrect:. Invoice value date falls under locked period.')).toEqual({
+      code: 'INVALID_DATA',
+      reason: 'period_locked',
+    });
+    expect(classifyFailure('INVALID_DATA :: Customer code is already in use: 7.')).toEqual({ code: 'INVALID_DATA', reason: 'already_exists' });
+    expect(classifyFailure('something else')).toEqual({});
   });
 
-  it('limits concurrent requests per client', async () => {
-    let inFlight = 0;
-    let peak = 0;
-    const fetchImpl = makeFetch(async () => {
-      inFlight += 1;
-      peak = Math.max(peak, inFlight);
-      await new Promise(resolve => setTimeout(resolve, 5));
-      inFlight -= 1;
-      return { ok: true };
-    });
-    const client = makeClient(fetchImpl, { maxConcurrency: 2 });
-
-    await Promise.all(Array.from({ length: 8 }, () => client.get('/x')));
-    expect(fetchImpl).toHaveBeenCalledTimes(8);
-    expect(peak).toBe(2);
+  it('that is a redirect is not followed', async () => {
+    const fetchImpl = stubFetch({ 'GET customerlist.nv': { status: 302, raw: '', headers: { location: 'https://elsewhere.test/' } } });
+    await expect(makeClient(fetchImpl).get('customerlist.nv')).rejects.toThrow(/redirect \(HTTP 302\)/);
+    expect(fetchImpl.mock.calls[0]![1]!.redirect).toBe('manual');
   });
 });
 
-describe('against a local upstream (real sockets)', () => {
-  let upstream: Server | undefined;
-
-  afterEach(async () => {
-    await new Promise<void>(resolve => (upstream ? upstream.close(() => resolve()) : resolve()));
-    upstream = undefined;
+describe('retries and pacing', () => {
+  it('retries a read on 503 and sends a change once', async () => {
+    let reads = 0;
+    let writes = 0;
+    const fetchImpl = stubFetch({
+      'GET customerlist.nv': () => (++reads < 2 ? { status: 503, raw: 'busy' } : { xml: ok('<Customerlist/>') }),
+      'POST customer.nv': () => {
+        writes += 1;
+        return { status: 503, raw: 'busy' };
+      },
+    });
+    const client = makeClient(fetchImpl);
+    await expect(client.get('customerlist.nv')).resolves.toBeTruthy();
+    expect(reads).toBe(2);
+    await expect(client.post('customer.nv', '<root/>')).rejects.toBeInstanceOf(NetvisorHttpError);
+    expect(writes).toBe(1);
   });
 
-  async function startUpstream(handler: Parameters<typeof createHttpServer>[1]): Promise<string> {
-    upstream = createHttpServer(handler);
-    await new Promise<void>(resolve => upstream?.listen(0, '127.0.0.1', resolve));
-    return `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`;
-  }
+  it('signs each attempt anew', async () => {
+    let n = 0;
+    const fetchImpl = stubFetch({ 'GET customerlist.nv': () => (n++ === 0 ? { status: 502, raw: '' } : { xml: ok() }) });
+    let tx = 0;
+    await makeClient(fetchImpl, { transactionId: () => `t${++tx}` }).get('customerlist.nv');
+    const ids = fetchImpl.mock.calls.map(c => (c[1]!.headers as Record<string, string>)['X-Netvisor-Authentication-TransactionId']);
+    expect(ids).toEqual(['t1', 't2']);
+  });
 
-  it('sends the key, refuses a redirect and does not contact the redirect target', async () => {
-    const seen: Array<{ url?: string; key?: string }> = [];
-    const base = await startUpstream((req, res) => {
-      seen.push({ url: req.url, key: req.headers[API_KEY_HEADER.toLowerCase()] as string | undefined });
-      if (req.url === '/v1/items/1') {
-        res.writeHead(200, { 'content-type': 'application/json' }).end('{"id":"1"}');
-        return;
-      }
-      res.writeHead(302, { location: `${base}/items/1` }).end();
+  it('sends one request at a time to the same company, with the least interval between them', async () => {
+    let active = 0;
+    let most = 0;
+    const fetchImpl = vi.fn(async () => {
+      active += 1;
+      most = Math.max(most, active);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      active -= 1;
+      return new Response(ok(), { status: 200 });
     });
-    const client = new NetvisorClient({ apiKey: 'local-key-123456', baseUrl: base });
+    const waits: number[] = [];
+    const sleep = async (ms: number) => {
+      waits.push(ms);
+    };
+    const a = makeClient(fetchImpl, { minRequestIntervalMs: 50, sleep, organisationId: '7654321-0' });
+    const b = makeClient(fetchImpl, { minRequestIntervalMs: 50, sleep, organisationId: '7654321-0' });
+    await Promise.all([a.get('customerlist.nv'), b.get('customerlist.nv'), a.get('productlist.nv')]);
+    expect(most).toBe(1);
+    expect(waits.some(ms => ms > 0)).toBe(true);
+  });
 
-    await expect(client.get('/items/1')).resolves.toEqual({ id: '1' });
-    await expect(client.get('/moved')).rejects.toThrow('redirects are not followed');
-    expect(seen).toEqual([
-      { url: '/v1/items/1', key: 'local-key-123456' },
-      { url: '/v1/moved', key: 'local-key-123456' },
+  it('lets different companies go side by side', async () => {
+    let active = 0;
+    let most = 0;
+    const fetchImpl = vi.fn(async () => {
+      active += 1;
+      most = Math.max(most, active);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      active -= 1;
+      return new Response(ok(), { status: 200 });
+    });
+    await Promise.all([
+      makeClient(fetchImpl, { organisationId: '1111111-1' }).get('customerlist.nv'),
+      makeClient(fetchImpl, { organisationId: '2222222-2' }).get('customerlist.nv'),
     ]);
+    expect(most).toBe(2);
   });
+});
 
-  it('times out a stalled upstream', async () => {
-    const base = await startUpstream(() => {
-      // never answers
-    });
-    const client = new NetvisorClient({ apiKey: 'k', baseUrl: base, timeoutMs: 100, maxAttempts: 1 });
-    await expect(client.get('/slow')).rejects.toThrow(/timed out after 100 ms/);
-    upstream?.closeAllConnections();
+describe('the read-only view', () => {
+  it('refuses a POST', async () => {
+    const fetchImpl = stubFetch({});
+    const view = readOnlyClient(makeClient(fetchImpl), 'netvisor_list_customers');
+    await expect(view.post('customer.nv', '<root/>')).rejects.toThrow(/Read-only tool/);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

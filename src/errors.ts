@@ -1,3 +1,4 @@
+import type { NetvisorErrorCode, NetvisorFailureReason } from './netvisor/client.js';
 /**
  * Errors and redaction.
  *
@@ -57,10 +58,10 @@ function headerPattern(name: string): RegExp {
 
 /** Patterns that are always applied: credential-shaped key/value pairs. They hold no secret values. */
 const BASE_PATTERNS: readonly RegExp[] = [
-  headerPattern('x-api-key'),
+  headerPattern('x-netvisor-authentication-mac'),
   // Any scheme word (Bearer, Basic, Token, ...) followed by the credentials.
   /["']?authorization["']?\s*[:=]\s*["']?(?:[a-z][\w-]*\s+)?[^"',\s}]+/gi,
-  /(apiKey|NETVISOR_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
+  /(partnerKey|customerKey|NETVISOR_PARTNER_KEY|NETVISOR_CUSTOMER_KEY|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
 ];
 
 /** What redaction and the sink check need of a redactor: a SecretRedactor, or its `forRecords` view. */
@@ -213,10 +214,27 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
 
 /** Our own guidance per HTTP status. Replace or extend with the vendor's documented statuses. */
 const STATUS_HINTS: Record<number, string> = {
-  401: 'The API key was rejected (invalid or expired). The server operator must renew NETVISOR_API_KEY.',
-  403: 'The API key has no access to this resource. Retrying will not help.',
-  404: 'The object was not found, or the API key has no access to it. Check the ids.',
-  429: 'The upstream API is throttling requests. Wait and retry later.',
+  400: 'Netvisor refused the request as invalid; nothing was changed. Check the values and try again with corrected input.',
+  401: 'Netvisor refused the API identifiers (wrong keys, an inactive user, or the wrong partner). The company must check its API identifiers in Netvisor.',
+  403: 'Netvisor gave no access: the integration is not allowed for this resource in the company\'s interface resource access rights, or the user lacks the right. Retrying will not help.',
+  410: 'The company is no longer available in Netvisor (suspended or terminated).',
+  429: 'Netvisor is throttling requests. Wait and retry later.',
+};
+
+/** Our own text for Netvisor's known failure messages (src/netvisor/client.ts, classifyFailure). */
+const REASON_HINTS: Record<NetvisorFailureReason, string> = {
+  keys_invalid: 'The API identifiers are not valid, or the user who made them is no longer active.',
+  partner_not_found: 'The software partner id is not known to Netvisor.',
+  company_not_found: 'The company was not found, or the API identifiers have no access to it: check the Business ID.',
+  resource_not_allowed: 'The company has not allowed this integration for this resource under Interface resource access rights.',
+  uri_invalid: 'Netvisor could not verify the request signature.',
+  request_not_unique: 'Netvisor saw the same transaction id twice; nothing was changed.',
+  period_locked: 'The date falls in a locked accounting period, or in a financial period that has not been created.',
+  not_found: 'Something the request refers to (a customer, product, dimension or similar) was not found in Netvisor.',
+  account_not_found: 'An account the request refers to was not found in the chart of accounts.',
+  already_exists: 'Something with the same code or name already exists in Netvisor.',
+  xml_invalid: 'Netvisor could not validate the request.',
+  vat_missing: 'A VAT code is missing on a line.',
 };
 
 /**
@@ -232,8 +250,22 @@ export class NetvisorHttpError extends Error {
   /** The vendor's own id for the request, when a response header gives one as a UUID or hex id. */
   readonly requestId?: string;
 
-  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
-    super(httpErrorMessage(input.status, input.retryAfter));
+  /** Netvisor's error code, from the fixed list NETVISOR_ERROR_CODES. */
+  readonly code?: NetvisorErrorCode;
+  /** Our reason for a known Netvisor message (classifyFailure). */
+  readonly reason?: NetvisorFailureReason;
+
+  constructor(input: {
+    status: number;
+    url: string;
+    retryAfter?: string;
+    requestId?: string;
+    code?: NetvisorErrorCode;
+    reason?: NetvisorFailureReason;
+  }) {
+    super(httpErrorMessage(input.status, input.retryAfter, input.code, input.reason));
+    this.code = input.code;
+    this.reason = input.reason;
     this.name = 'NetvisorHttpError';
     this.status = input.status;
     this.url = describeUrl(input.url);
@@ -325,11 +357,18 @@ export function failureMetadata(error: unknown): FailureMetadata | undefined {
 }
 
 /** The whole text of an HTTP error: status, our hint, and a parsed Retry-After in seconds. */
-export function httpErrorMessage(status: number, retryAfter?: string): string {
+export function httpErrorMessage(
+  status: number,
+  retryAfter?: string,
+  code?: NetvisorErrorCode,
+  reason?: NetvisorFailureReason,
+): string {
   const retryMs = parseRetryAfterMs(retryAfter);
   return [
     `Netvisor API request failed with HTTP ${status}`,
-    Object.hasOwn(STATUS_HINTS, status) ? STATUS_HINTS[status] : undefined,
+    code ? `code=${code}` : undefined,
+    reason ? `reason=${reason}` : undefined,
+    reason ? REASON_HINTS[reason] : Object.hasOwn(STATUS_HINTS, status) ? STATUS_HINTS[status] : undefined,
     retryMs === undefined ? undefined : `retry-after=${Math.ceil(retryMs / 1000)}s`,
   ]
     .filter(Boolean)

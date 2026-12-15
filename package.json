@@ -1,8 +1,8 @@
 {
   "name": "mcp-server-netvisor",
-  "version": "0.8.1",
+  "version": "0.1.0",
   "mcpName": "io.github.borgels/mcp-server-netvisor",
-  "description": "Unofficial MCP server for the Netvisor API.",
+  "description": "Unofficial MCP server for Visma Netvisor: customers, vendors, sales and purchase invoices, payments, vouchers, balances and overviews.",
   "type": "module",
   "main": "./dist/transports/stdio.js",
   "exports": {
@@ -38,7 +38,10 @@
   "keywords": [
     "mcp",
     "model-context-protocol",
-    "netvisor"
+    "netvisor",
+    "visma",
+    "accounting",
+    "finland"
   ],
   "author": "",
   "license": "FSL-1.1-ALv2",
@@ -51,6 +54,7 @@
   "homepage": "https://github.com/borgels/mcp-server-netvisor#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "fast-xml-parser": "^5.12.1",
     "zod": "^4.6.7"
   },
   "overrides": {

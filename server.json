@@ -2,34 +2,55 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.borgels/mcp-server-netvisor",
   "title": "Netvisor",
-  "description": "Unofficial MCP server for the Netvisor API.",
+  "description": "Unofficial MCP server for Visma Netvisor (Finnish accounting).",
   "repository": {
     "url": "https://github.com/borgels/mcp-server-netvisor",
     "source": "github"
   },
-  "version": "0.8.1",
+  "version": "0.1.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "mcp-server-netvisor",
-      "version": "0.8.1",
+      "version": "0.1.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "NETVISOR_API_KEY",
-          "description": "API key for the Netvisor API.",
+          "name": "NETVISOR_PARTNER_ID",
+          "description": "Software partner id.",
+          "isRequired": true
+        },
+        {
+          "name": "NETVISOR_PARTNER_KEY",
+          "description": "Software partner key.",
           "isRequired": true,
           "isSecret": true
         },
         {
-          "name": "NETVISOR_BASE_URL",
-          "description": "Base URL of the Netvisor API.",
+          "name": "NETVISOR_CUSTOMER_ID",
+          "description": "The company's integration user id.",
+          "isRequired": true
+        },
+        {
+          "name": "NETVISOR_CUSTOMER_KEY",
+          "description": "The company's integration user key.",
           "isRequired": true,
-          "placeholder": "https://api.vendor.test/v1"
+          "isSecret": true
+        },
+        {
+          "name": "NETVISOR_ORGANISATION_ID",
+          "description": "The company's Business ID (Y-tunnus).",
+          "isRequired": true,
+          "placeholder": "1234567-8"
+        },
+        {
+          "name": "NETVISOR_BASE_URL",
+          "description": "Netvisor API host: production or the test environment.",
+          "default": "https://integration.netvisor.fi"
         },
         {
           "name": "NETVISOR_ENABLE_WRITES",

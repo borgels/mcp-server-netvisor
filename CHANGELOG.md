@@ -1,6 +1,27 @@
 # Changelog
 
-## 0.8.1
+## 0.1.0
+
+First version, built on the server template 0.8.1 (its own history below).
+
+- Netvisor's XML API with HMAC-SHA256 signed requests, one request at a time
+  per company with a least interval, retries with backoff for reads only, and
+  Netvisor's error codes classified into reasons without its message text.
+- Tools for customers, vendors, products, sales invoices and orders, credit
+  notes, payments received, purchase invoices with review, approval for
+  payment (marked as moving money) and comments, outgoing payments, vouchers,
+  accounts, balances, fiscal periods, dimensions, voucher types and payment
+  terms.
+- Overviews: receivables (ageing, per customer), payables (by approval and
+  due date) and profit and loss compared with the previous fiscal period.
+- `check_connection` with a reason when the keys, the company or the
+  interface rights are not right.
+- Guards against duplicate creates; no bank details are ever sent; only
+  drafts can be deleted.
+
+## Template history
+
+### 0.8.1
 
 - Redaction of answers: only whole secrets and their encoded forms (as they
   are, URL-encoded, JSON-escaped) are removed from what goes back to the
@@ -13,7 +34,7 @@
 - When one secret contains another, the longer one is replaced first.
 - New `test/gateway-whole-secret.test.ts`.
 
-## 0.8.0
+### 0.8.0
 
 - Business functions (`src/functions.ts`, shared with every server): a small,
   versioned list of what a tool can carry out (`supplier.create`,
@@ -31,7 +52,7 @@
 - `scripts/sync-shared.mjs` copies `src/functions.ts` and
   `test/functions.test.ts`.
 
-## 0.7.0
+### 0.7.0
 
 - Changes in batch (`src/batch.ts`, shared with every server): a tool can take
   `items`, 1 to 200 independent rows per call (`MAX_BATCH_ITEMS`). Every row is
@@ -54,7 +75,7 @@
   record the counts per outcome.
 - `scripts/sync-shared.mjs` copies `src/batch.ts` and `test/batch.test.ts`.
 
-## 0.6.0
+### 0.6.0
 
 - Conformance test (`test/conformance.test.ts`): one file, the same in every
   server built from the template, that checks the shared baseline in each
@@ -74,7 +95,7 @@
 - CI tests on Node 22, 24 and 26; the image is built on `node:26-alpine`.
 - Releasing: every version gets a tag.
 
-## 0.5.0
+### 0.5.0
 
 - Answers in a fixed form. A tool can declare `outputShape` (zod); the handler
   maps the vendor's response into it. The form is listed as `outputSchema` on
@@ -89,7 +110,7 @@
   given), in
   `src/netvisor/invoices.ts`, with tests in `test/output-schema.test.ts`.
 
-## 0.4.0
+### 0.4.0
 
 - Gateway: act as a person. A host passes `actAs: { email, name? }` (the
   person it verified) in the call context; a handler reads it with
@@ -101,12 +122,12 @@
   audit record, text or field of its own (`src/act-as.ts`, README "Act as a
   person", docs/NEW-SERVER.md).
 
-## 0.3.1
+### 0.3.1
 
 - Licensor and copyright holder corrected to Borgels Services ApS in `LICENSE` and
   `CONTRIBUTING.md`. The license is unchanged (FSL-1.1-ALv2).
 
-## 0.3.0
+### 0.3.0
 
 - License changed from Apache-2.0 to the Functional Source License, Version 1.1,
   ALv2 Future License (FSL-1.1-ALv2), so every server generated from the
@@ -114,13 +135,13 @@
   its release. `CONTRIBUTING.md` added with the matching license terms for
   contributions.
 
-## 0.2.1
+### 0.2.1
 
 - A redirect the client refuses is thrown as `UpstreamRedirectError` (same
   message, the Location is never read), so the gateway's error result
   carries `failure: { httpStatus, requestId? }` for it too.
 
-## 0.2.0
+### 0.2.0
 
 - Gateway error results carry failure metadata: when the upstream API
   answered with an HTTP error, the result has `failure: { httpStatus,
@@ -134,7 +155,7 @@
   error code or message. The shared helpers are in `src/errors.ts`
   (`vendorRequestId`, `requestIdFrom`, `failureMetadata`).
 
-## 0.1.1
+### 0.1.1
 
 - Gateway results: the data is now in the text block too. A successful
   `callTool` result has one text block with the summary, a blank line and
@@ -251,7 +272,7 @@
   tool with its schema, risk level and the upstream requests it may make,
   generated from the shared tool table, and the `NetvisorGateway` type.
 
-## 0.1.0
+### 0.1.0
 
 - Initial version: `netvisor_get_item` (read) and `netvisor_create_item`
   (write, disabled unless `NETVISOR_ENABLE_WRITES=true`), stdio and

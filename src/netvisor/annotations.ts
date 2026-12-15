@@ -17,6 +17,14 @@ export const WRITE_TOOL_ANNOTATIONS = {
   openWorldHint: true,
 } as const;
 
+/** A write that only adds something new (a customer, an invoice, a voucher): never changes or deletes what exists. */
+export const CREATE_TOOL_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: true,
+} as const;
+
 /**
  * Appended to the description of tools that return upstream content, which
  * may be written by third parties and can contain anything.

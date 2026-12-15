@@ -1,30 +1,64 @@
 # mcp-server-netvisor
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server for the Netvisor API. It lets an MCP client (Claude or any other MCP-capable assistant) read data from the Netvisor API and, when enabled, write to it.
+A [Model Context Protocol](https://modelcontextprotocol.io) server for [Visma Netvisor](https://netvisor.fi), the Finnish accounting and financial management system. It lets an MCP client (Claude or any other MCP-capable assistant) work with one Netvisor company: customers, vendors, products, sales invoices and orders, payments, purchase invoices and their approval, vouchers, accounts and balances, dimensions, and overviews of receivables, payables and profit and loss.
 
-> This is an independent, unofficial project. It is not developed, endorsed or supported by &lt;Vendor&gt;.
+> This is an independent, unofficial project. It is not developed, endorsed or supported by Visma. Netvisor is a trademark of its owner.
 
 - Read-only by default; writes are opt-in per instance.
-- One set of upstream credentials per server instance; the server does no per-user authorization itself (see [Security model](#security-model)).
+- One Netvisor company per server instance (its Business ID is sent with every request); the server does no per-user authorization itself (see [Security model](#security-model)).
+- Follows Netvisor's guidance for MCP integrations: one request at a time per company with a pause between requests, retries with backoff for reads only, input checked before anything is sent with machine-readable refusals, guards against duplicate creates, and tool descriptions that state each change's side effects.
 - Two transports: stdio for local clients, stateless streamable HTTP for containers and gateways.
 - Embeddable: the `./gateway` export exposes the same tools, validation, policy and audit to a host application.
 
 ## Tools
 
-| Tool | Purpose |
-|---|---|
-| `netvisor_get_item` | Fetch one item by id. |
-| `netvisor_get_invoice` | Fetch one invoice by id, in a fixed form (dates ISO 8601, total as a decimal string with the currency). |
-| `netvisor_create_item` *(write)* | Create an item. |
-| `netvisor_create_items` *(write, batch)* | Create up to 200 items in one call, one request per row. |
-| `netvisor_set_item_prices` *(write, batch)* | Set the price of up to 200 items in one call, through the API's batch endpoint. |
+Names are stable. Over MCP each tool has the prefix `netvisor_`; in the gateway catalog it has none. Every change acts only on the one company the connection is for.
+
+| Tool | Kind | Purpose |
+|---|---|---|
+| `check_connection` | read | Whether the keys, the company and the interface rights work, with a reason when they do not (`keys_invalid`, `partner_not_found`, `company_not_found`, `resource_not_allowed`, ...), and which resources the company has not allowed. |
+| `list_customers`, `get_customers` | read | Customers, and up to 500 customer cards. |
+| `create_customer`, `update_customer` | write | Create or change a customer. Refuses a duplicate by Business ID, code or name. Never sets bank details. |
+| `list_vendors`, `get_vendors` | read | Vendors (suppliers), and their cards. |
+| `create_vendor`, `update_vendor` | write | Create or change a vendor. Never sets or changes the vendor's bank accounts. |
+| `list_products`, `get_products` | read | Products, and their cards. |
+| `create_product`, `update_product` | write | Create or change a product. |
+| `list_sales_invoices`, `get_sales_invoice`, `get_sales_order` | read | Sales invoices, drafts and orders with filters; one invoice or order with lines. |
+| `create_sales_invoice` | write | A new sales invoice, created unsent (Netvisor sends it only when a user does). Uses the customer's default payment term when none is given. |
+| `create_sales_order` | write | A new sales order. |
+| `create_credit_note`, `match_credit_note` | write | Credit an invoice in full or in part (negative lines), and match a credit note to the invoice. |
+| `set_sales_invoice_status`, `set_sales_order_status` | write | Change the status of an invoice or order. |
+| `delete_sales_draft` | write | Delete an unsent invoice without a voucher, or an undelivered order; checked right before. |
+| `invoice_sales_orders` | write | Turn delivered orders into invoices. |
+| `list_sales_payments` | read | Payments received. |
+| `register_sales_payment`, `match_sales_payment` | write | Record a payment received for a sales invoice in the books, and match a payment to an invoice. Moves no money. |
+| `list_purchase_invoices`, `get_purchase_invoice` | read | Purchase invoices with filters; one with lines, payment information and handling history. |
+| `review_purchase_invoice` | write | Mark a purchase invoice reviewed (checked) or rejected in Netvisor's circulation. |
+| `approve_purchase_invoice` | write, **moves money** | Approve a purchase invoice for payment. The payment itself is still made in Netvisor or the bank, to the payee on the invoice. |
+| `comment_purchase_invoice` | write | Add a comment to a purchase invoice. |
+| `list_purchase_payments` | read | Outgoing payments. |
+| `list_vouchers`, `find_vouchers` | read | Vouchers (accounting ledger) for up to two years; find vouchers by text, amount, account or number. |
+| `create_voucher` | write | Post a voucher. Lines must add up to zero; refuses the same voucher twice. |
+| `list_accounts`, `get_account_balances`, `list_accounting_periods` | read | Chart of accounts (read only), balances on given dates, fiscal periods with lock dates. |
+| `list_dimensions` | read | Dimensions and their items. |
+| `create_dimension_item`, `rename_dimension_item` | write | Add or rename a dimension item. |
+| `list_voucher_types`, `list_payment_terms` | read | Voucher types and payment terms. |
+| `receivables_overview` | read | What customers owe: total open and overdue, ageing, per customer, most overdue invoices. |
+| `payables_overview` | read | Unpaid purchase invoices: waiting for review, reviewed, approved for payment, overdue and due soon. |
+| `profit_and_loss` | read | Income statement for a period from the ledger, compared with the same months of the previous fiscal period (fiscal periods may be up to 18 months). |
+
+The tool that moves money is marked in the catalog (`movesMoney: true`, `requiresConfirmation: true`, function `payment.approve`) and its description starts with "MOVES MONEY". No tool can choose or change who receives money: no tool sets bank details, and there is no tool that creates a payment.
+
+Not in this version (see the issues): posting and importing purchase invoices, payment proposals, purchase orders, travel expenses, payroll, attachments. The chart of accounts, users, rights, settings and bank details cannot be changed through this server, and nothing booked or sent can be deleted.
 
 ## Quick start
 
-Requires Node.js 22 or later and an API key for the Netvisor API.
+Requires Node.js 22 or later, and in Netvisor: a package with the Web Service Interface (integrations need Professional, Premium or Palkat), a software partner id and key, and for the company an integration user's customer id and key with the needed resources allowed under "Interface resource access rights".
+
+Install a release (the tarball is attached to each GitHub release):
 
 ```bash
-npx mcp-server-netvisor
+npm install -g https://github.com/borgels/mcp-server-netvisor/releases/download/v0.1.0/mcp-server-netvisor-0.1.0.tgz
 ```
 
 Or build from source:
@@ -40,8 +74,10 @@ Claude Code:
 
 ```bash
 claude mcp add netvisor \
-  --env NETVISOR_API_KEY=<key> --env NETVISOR_BASE_URL=<base url> \
-  -- npx -y mcp-server-netvisor
+  --env NETVISOR_PARTNER_ID=<partner id> --env NETVISOR_PARTNER_KEY=<partner key> \
+  --env NETVISOR_CUSTOMER_ID=<customer id> --env NETVISOR_CUSTOMER_KEY=<customer key> \
+  --env NETVISOR_ORGANISATION_ID=<business id> \
+  -- mcp-server-netvisor
 ```
 
 Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio servers:
@@ -50,11 +86,13 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
 {
   "mcpServers": {
     "netvisor": {
-      "command": "npx",
-      "args": ["-y", "mcp-server-netvisor"],
+      "command": "mcp-server-netvisor",
       "env": {
-        "NETVISOR_API_KEY": "<key>",
-        "NETVISOR_BASE_URL": "<base url>"
+        "NETVISOR_PARTNER_ID": "<partner id>",
+        "NETVISOR_PARTNER_KEY": "<partner key>",
+        "NETVISOR_CUSTOMER_ID": "<customer id>",
+        "NETVISOR_CUSTOMER_KEY": "<customer key>",
+        "NETVISOR_ORGANISATION_ID": "<business id>"
       }
     }
   }
@@ -68,8 +106,7 @@ Images are published to `ghcr.io/borgels/mcp-server-netvisor`: `latest` and the 
 ```bash
 TOKEN=$(openssl rand -hex 32); echo "$TOKEN"
 docker run -d --name netvisor-mcp -p 127.0.0.1:3000:3000 \
-  -e NETVISOR_API_KEY=<key> \
-  -e NETVISOR_BASE_URL=<base url> \
+  --env-file netvisor.env \
   -e MCP_HTTP_TOKEN="$TOKEN" \
   ghcr.io/borgels/mcp-server-netvisor:latest
 
@@ -85,15 +122,21 @@ Clients send `Authorization: Bearer <MCP_HTTP_TOKEN>`. The server will not start
 
 Configuration is read from the environment (see `.env.example`). Invalid numbers, booleans, URLs and unknown tool names stop the server at startup. Booleans accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`.
 
-### Upstream API
+### Netvisor API
 
 | Variable | Default | Description |
 |---|---|---|
-| `NETVISOR_API_KEY` | – | **Required.** API key. |
-| `NETVISOR_BASE_URL` | – | **Required.** Base URL of the API. Must be `https` (loopback `http` is allowed for local mocks). |
-| `NETVISOR_ALLOW_CUSTOM_BASE_URL` | `false` | Allow a base URL outside the hosts the server expects, when such a list is configured. |
-| `NETVISOR_TIMEOUT_MS` | `30000` | Timeout per request attempt. |
-| `NETVISOR_MAX_CONCURRENCY` | `4` | Maximum concurrent upstream requests. |
+| `NETVISOR_PARTNER_ID` | – | **Required.** Software partner id. |
+| `NETVISOR_PARTNER_KEY` | – | **Required.** Software partner key (secret). |
+| `NETVISOR_CUSTOMER_ID` | – | **Required.** The company's integration user id. |
+| `NETVISOR_CUSTOMER_KEY` | – | **Required.** The company's integration user key (secret). |
+| `NETVISOR_ORGANISATION_ID` | – | **Required.** The company's Business ID (Y-tunnus), e.g. `1234567-8`. |
+| `NETVISOR_BASE_URL` | `https://integration.netvisor.fi` | Production; `https://isvapi.netvisor.fi` is Netvisor's test environment. Must be `https` on `netvisor.fi` (loopback `http` is allowed for local mocks). |
+| `NETVISOR_ALLOW_CUSTOM_BASE_URL` | `false` | Allow a base URL outside `netvisor.fi`. |
+| `NETVISOR_SENDER` | `mcp-server-netvisor` | Name of the integration sent with every request (Netvisor wants a unique name per integrated application). |
+| `NETVISOR_LANGUAGE` | `EN` | Interface language: `EN`, `FI` or `SE`. |
+| `NETVISOR_TIMEOUT_MS` | `120000` | Timeout per request attempt (Netvisor recommends at least 120 seconds). |
+| `NETVISOR_MIN_REQUEST_INTERVAL_MS` | `250` | Least pause between two requests to the same company; requests to one company are sent one at a time. |
 | `NETVISOR_MAX_RESPONSE_BYTES` | `10485760` | Largest response body read (at most 100 MB). |
 
 ### Access control
@@ -125,23 +168,29 @@ A host application can run the tools in-process instead of over MCP:
 ```ts
 import { createNetvisorGateway, netvisorToolCatalog } from 'mcp-server-netvisor/gateway';
 
-const gateway = createNetvisorGateway({ apiKey: tenant.apiKey, baseUrl: tenant.baseUrl });
-const result = await gateway.callTool('get_item', { itemId: 'i1' }, { caller: 'user@netvisor.test' });
+const gateway = createNetvisorGateway({
+  partnerId, partnerKey,             // the software partner's
+  customerId, customerKey,           // the company's integration user
+  organisationId: company.businessId,
+  baseUrl: 'https://integration.netvisor.fi',
+  policy: { enableWrites: true, disabledTools: [], audit: record => log(record) },
+});
+const check = await gateway.callTool('check_connection', {}, { caller: 'user@example.test' });
+// check.structuredContent: { connected, reason, message, resources, missingResources }
 ```
 
-- **Explicit credentials.** `apiKey` and `baseUrl` are required; a missing value throws when the gateway is created. A gateway never reads `NETVISOR_API_KEY` or `NETVISOR_BASE_URL` from the environment, so one tenant cannot silently fall back to the process's credentials. The stdio and HTTP transports still read them from the environment.
-- **Several tenants in one process.** Create one gateway per set of credentials. Each instance redacts error text, tool results and audit records with its own key only; no secret is kept in a process-wide registry, and a dropped instance releases its key.
-- **Instance policy from the host.** Pass `policy` to `createNetvisorGateway`: `enableWrites` (default false), `disabledTools` (must name known tools) and `audit`, a function that receives each audit record instead of `NETVISOR_AUDIT_LOG` (without it the instance writes no audit; a write tool does not run if the sink throws on its start record). An instance with `policy` reads none of `NETVISOR_ENABLE_WRITES`, `NETVISOR_DISABLED_TOOLS`, `NETVISOR_AUDIT_LOG` or `NETVISOR_ALLOW_CUSTOM_BASE_URL`, so tenants in one process can have different settings. Without `policy` the instance uses the environment, like the MCP server. Each call runs in a scope of its own, so a call made from inside another instance's call never inherits its policy, sink or redactor, and every audit record is redacted as a whole with the instance's own key before the sink sees it. The limits (`NETVISOR_TIMEOUT_MS`, ...) are still read from the environment and apply to every gateway in the process. Per-user and per-tenant authorization is the host's job.
-- **Result format.** A successful `callTool` result has `structuredContent` and one text block: a short summary, a blank line, and the same data as compact JSON, as the MCP specification recommends (many clients read only the text). The JSON is built from the redacted result, so it holds exactly `structuredContent`. An error result has only its text (a batch in which every row failed also keeps its outcome per row in `structuredContent`), and, when the upstream API answered with an HTTP error, `failure: { httpStatus, requestId? }`: the status, and the vendor's request id from a response header (`REQUEST_ID_HEADERS` in `src/errors.ts`) only when it is a hex id of 8 to 64 characters (one run of hex digits, or groups of four or more joined by single hyphens, as in a UUID) and does not hold the shape of a personal number. A host can count failures from it without reading their text. Never the response body, the vendor's error code or message.
-- **Answers in a fixed form.** A tool that declares an output form (`outputSchema` in the catalog and on `gateway.tools`, JSON Schema with an object root) returns its data as `structuredContent` in exactly that form: amounts as decimal strings with exactly two decimals and an ISO 4217 currency code (or integers in minor units, named so, also for a currency with 0 or 3 decimals), dates as ISO 8601, a value the vendor did not give as `null`. A host can list the form to its clients and check each answer against it. Over MCP the server checks the answer itself before it sends `structuredContent`; one that does not fit is never refused, it goes on as text only behind a note that the call succeeded, marked as an error for the protocol only (a client with the form refuses a successful answer without `structuredContent`). A tool without a form passes the vendor's data on as before.
-- **Act as a person.** A host that has verified the person a call is made for passes `actAs: { email, name? }` in the call context (`src/act-as.ts`). A handler reads it with `currentActAs()` and makes the call's changes as the person's own user in the system, found by that email (a header or a user field, as the vendor documents it). When the person has no single active user there, or the key may not act for others, the handler throws `ActAsRefusedError` and the result is an error with `actAsRefused` (`no_user`, `not_permitted`) and a fixed text: a change is never made as the key's own user instead. A malformed `actAs` refuses the call (`invalid`) before anything is sent. Whether a read also goes as the person is decided per server and written in its README. The server adds the email to no audit record, text or field of its own; data the system returns is passed on as it is. Only an absent `actAs` means no person (`null` is refused). Without `actAs` every call runs as the key's own user. The netvisor API has no users, so the netvisor tools only carry the context; see a server with users (for netvisor Zammad's `From` header) for a full implementation.
-- **Changes in batch.** A batch tool changes many independent rows in one call (`src/batch.ts`): its input is `items`, 1 to 200 rows (`MAX_BATCH_ITEMS`; a tool may set a lower limit for its API, never a higher one). Every row is checked before anything is sent (its schema, then the tool's own check, such as two rows for the same record); one bad row and nothing is sent, and the error names the row (`items[3].price`). Where the API has a batch endpoint the rows go through it, split into the vendor's own chunk size; otherwise each row is its own request, at most 4 at a time (`BATCH_CONCURRENCY`). After a 401, 403 or 429 the rows not yet sent are not sent. The answer's `structuredContent` has `total`, `ok`, `failed`, `unknown` and `items`, one outcome per row by its `index`: `ok`, `failed` (certainly not carried out, with the reason: never sent, or its write request itself was refused with a 4xx other than 408) or `unknown` (a timeout, a 3xx, a 408 or a 5xx on the write, or any error from a request after the write: it may have been carried out, so check it before repeating it). A server marks the one request that writes a row with `rowWrite`; an error from any other request leaves the row `unknown`. The person to act as is resolved once, before the rows are sent. A result withheld by the key check says that the rows may have been carried out. The text says first what happened to the rows; it says that the call changed nothing only when every row failed, and only then is the result an error. The catalog marks a batch tool with `batch: { itemsField: 'items', maxItems, itemLogFields }`: `itemLogFields` names the fields of a row a host may log (ids, numbers, amounts; never free text), so a host can write one log line per row before it calls the tool and one outcome per row after it. For the host's permission check a batch is one call to one tool.
-- **Tool catalog.** `netvisorToolCatalog` is a frozen list of every tool: `name` (without the `netvisor_` prefix), `title`, `description`, `riskLevel` (`read`, `write` or `destructive`), `enabledByDefault`, `inputSchema` (JSON Schema), `outputSchema` (JSON Schema, only on a tool with a fixed answer form), `batch` (only on a batch tool, see above), `functions` (the business functions it carries out, see below), `broad` (true when a tool can read more than its name says, so a host gives it only to roles that may read everything) and `upstream`, the API requests the tool may make (`access`, `method` and path template). It is generated from the same tool table as the MCP server, so it cannot drift from the registered tools. `netvisorGatewayTools` holds the same definitions without `upstream` and `broad`; `gateway.tools` lists those enabled on the instance.
-- **Business functions.** Every tool says which business functions it carries out against the vendor's API: `functions` on the tool definition, in the catalog and on `gateway.tools`, with ids from the shared, versioned list in `src/functions.ts` (`supplier.create`, `supplier.bank_details`, `payment.approve`, `payment.execute`, `payment.refund`, `payment.register`, `ledger.post`, `invoice.issue`, `credit_note.issue`, `payroll.change`, `user.create`, `user.assign_role`, `user.grant_admin`). A host uses them to warn about segregation of duties, for netvisor that one person can both create a supplier and pay it. A read tool has `functions: []`. A write tool that carries out none of them also has `[]`, with a comment saying so (all the netvisor tools do). A tool that does two names both: one that creates a supplier together with its bank details has `['supplier.create', 'supplier.bank_details']`, and one that sends an invoice and posts it has `['invoice.issue', 'ledger.post']`. An id never changes meaning: a changed function gets a new id and the old one is marked `deprecated`; the list only grows, and each change raises `FUNCTIONS_VERSION`. `netvisorServerInfo` says which version of the list the tools are labelled against (`functionsVersion`) and, when it is known, the vendor's API version (`vendorApi`, null for the Netvisor API), so a host can see when either changes. The conformance test runs `functionLabelProblems` on the catalog: a tool without `functions`, an unknown or deprecated id, or a function on a read tool fails it.
+- **Explicit credentials.** All six values are required; a missing value throws when the gateway is created. A gateway never reads them from the environment, so one company cannot silently fall back to the process's credentials. Both keys must be printable ASCII of at least 16 characters. The stdio and HTTP transports still read them from the environment.
+- **Several companies in one process.** Create one gateway per company. Each instance redacts error text, tool results and audit records with its own keys only. Requests to the same company (base URL and Business ID) are sent one at a time across all instances in the process, with the least interval between them; that queue holds no answers.
+- **Instance policy from the host.** Pass `policy` to `createNetvisorGateway`: `enableWrites` (default false), `disabledTools` (must name known tools) and `audit`, a function that receives each audit record instead of `NETVISOR_AUDIT_LOG` (without it the instance writes no audit; a write tool does not run if the sink throws on its start record). An instance with `policy` reads none of the policy variables from the environment. Per-user and per-company authorization is the host's job.
+- **Result format.** A successful `callTool` result has `structuredContent` and one text block with the same data as compact JSON. An error result has only its text, and, when Netvisor answered with an HTTP error, `failure: { httpStatus }`. Error texts are our own: Netvisor's error code from a fixed list (`INVALID_DATA`, `AUTHENTICATION_FAILED`, ...) and a reason we derived (`keys_invalid`, `resource_not_allowed`, `period_locked`, `not_found`, `already_exists`, ...), never Netvisor's message text. A refusal before sending says "Nothing was sent to Netvisor".
+- **Answers in a fixed form.** `check_connection` and the three overviews declare an `outputSchema`; amounts are decimal strings with two decimals in EUR, dates ISO 8601. Other tools pass Netvisor's data on as parsed from its XML (attributes become fields, text with attributes becomes `value`).
+- **Act as a person.** Netvisor's API identifiers belong to one integration user, so a call with `actAs` is refused (`actAsRefused: 'not_permitted'`); every call runs as the integration user.
+- **Tool catalog.** `netvisorToolCatalog` is a frozen list of every tool: `name` (without the `netvisor_` prefix), `title`, `description`, `riskLevel`, `enabledByDefault`, `inputSchema`, `outputSchema` (only on a tool with a fixed answer form), `functions`, `movesMoney`, `requiresConfirmation` (true only for a tool that moves money), `broad` and `upstream`, the Netvisor resources the tool may call (`access`, `method`, path). It is generated from the same tool table as the MCP server.
+- **Business functions.** Every tool says which business functions it carries out, with ids from the shared, versioned list in `src/functions.ts`: `supplier.create` (`create_vendor`), `invoice.issue` (`create_sales_invoice`, `invoice_sales_orders`), `credit_note.issue` (`create_credit_note`), `payment.register` (recording payments received and matching), `payment.approve` (`review_purchase_invoice`, `approve_purchase_invoice`) and `ledger.post` (`create_voucher`). A host uses them to warn about segregation of duties. `netvisorServerInfo` says which version of the list the tools are labelled against. The conformance test checks the labels.
 
 ## Threat model
 
-What this server guarantees about the API key, and what it does not. It is
+What this server guarantees about the two Netvisor keys (the partner key and the company's customer key), and what it does not. "The key" below means each of them. It is
 the yardstick for every change that touches errors, results or audit.
 
 **Scope.** Guarantees (a), (b) and (c) apply to the embeddable gateway
@@ -165,7 +214,7 @@ not held to these guarantees.
   Errors never quote the key, the configured address or a refused configuration value (a timeout names its limit in milliseconds).
 - **(c) Results go only to the tenant whose key it is.** One gateway
   instance per tenant; every call runs in a scope of its own; nothing about a
-  tenant is kept in process-wide state. The MCP server serves one key.
+  tenant is kept in process-wide state. The MCP server serves one company.
 
 **Not guaranteed (residual risk):** a vendor that deliberately echoes the
 customer's own key back in data. Results are redacted on a best-effort
@@ -202,14 +251,16 @@ on as the API returned them.
 
 ## Security model
 
-- **One shared identity.** Every caller acts with the rights of the configured API key. Give it the least rights that work and rotate it regularly.
-- **Per-user authorization belongs in front of the server.** The server checks a single bearer token and does not know the end user. For multi-user use, run it behind an identity-aware gateway that decides which users may call which tools, holds the bearer token, and is the only network path to the server. Hosts can also embed the tools through the `./gateway` module export and pass the caller identity into the audit log.
-- **Tool access is not data access.** A gateway controls who may call which tool; every permitted caller still sees everything the API key can see. To separate data, run several instances with different keys.
-- **Writes are off by default.** Write tools are annotated as destructive so clients can ask for confirmation. Read-only tools get a client that refuses non-GET requests. When `NETVISOR_AUDIT_LOG` is set, a write tool does not run unless its start record is written; without it there is no audit record.
-- **No answers are kept.** What the API answers is passed on to the caller and never stored or cached, not even briefly in memory: every call asks the API again. Rate limits are handled by retrying within a budget, not by reusing an earlier answer. The conformance test (`test/conformance.test.ts`) flags a cache in `src/`.
-- **Upstream content is untrusted input.** Data returned by the API may be written by anyone with access to it. Tool results label it as data; clients that combine this server with other tools should treat it accordingly.
-- **The API key stays on the API origin.** Redirects are never followed, the base URL must use `https`, and error messages and audit records are redacted (by each instance, with that instance's key) and size-capped. See the threat model above for what is and is not guaranteed.
-- **The HTTP transport fails closed.** It refuses to start on a non-loopback address or with any origin allowed unless a token is set, compares tokens in constant time, throttles failed authentication per client address, checks `Origin` and `Host` (DNS rebinding), and caps request bodies.
+- **One integration user.** Every caller acts with the rights of the configured integration user in Netvisor, limited by the resources the company allows under "Interface resource access rights". Allow only the resources you need and rotate the keys regularly.
+- **Per-user authorization belongs in front of the server.** The server checks a single bearer token and does not know the end user. For multi-user use, run it behind an identity-aware gateway that decides which users may call which tools, or embed the tools through `./gateway` and pass the caller into the audit log.
+- **Writes are off by default.** Write tools are annotated so clients can ask for confirmation. Read-only tools get a client that refuses POST requests. When `NETVISOR_AUDIT_LOG` is set, a write tool does not run unless its start record is written.
+- **No money to a new payee.** No tool sets or changes bank details for a vendor or customer, and no tool creates a payment. Approving a purchase invoice for payment is marked as moving money.
+- **Nothing booked is deleted.** Only a draft (an unsent sales invoice without a voucher, or an undelivered order) can be deleted, and its status is read right before.
+- **Duplicate guards.** Netvisor has no idempotency key, so before a create the server looks for the same record (same customer, date and total for an invoice; same date, text and lines for a voucher; same Business ID, code or name for a customer, vendor or product) and refuses with the key of the one it found, unless `allowDuplicate` is set. Creates and other changes are never retried automatically.
+- **No answers are kept.** What Netvisor answers is passed on to the caller and never stored or cached: every call asks Netvisor again. The conformance test flags a cache in `src/`.
+- **Upstream content is untrusted input.** Data returned by Netvisor may be written by anyone with access to the company. XML with a document type declaration is refused unread.
+- **The keys stay with Netvisor's origin and are never sent.** Requests are signed with HMAC-SHA256 (the keys themselves never leave the process), redirects are never followed, the base URL must be `https` on `netvisor.fi`, and error messages and audit records are redacted and size-capped. See the threat model above.
+- **The HTTP transport fails closed.** It refuses to start on a non-loopback address or with any origin allowed unless a token is set, compares tokens in constant time, throttles failed authentication per client address, checks `Origin` and `Host`, and caps request bodies.
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
@@ -223,6 +274,8 @@ npm test
 npm run build
 ```
 
+`scripts/live-probe.ts` runs the connection check, every read tool and two changes that are set back (a customer comment, a draft invoice that is deleted) against a company, normally in Netvisor's test environment. It prints only tool names, ok or the error, and list sizes.
+
 `test/conformance.test.ts` checks the baseline shared by all servers built from this template: license, Node versions, strict type checking, CI steps and pinned actions, Dependabot, README sections, changelog, no answer cache, and a title, risk level and input schema for every tool in the catalog. It is the same file in every server; change it in the template, never in a server.
 
 Project layout:
@@ -230,7 +283,9 @@ Project layout:
 | Path | Contents |
 |---|---|
 | `src/tools/netvisor.ts` | Shared tool table (MCP and gateway), policy and audit wrapper. |
-| `src/netvisor/` | Upstream client, API calls, policy, audit, tool annotations. |
+| `src/netvisor/client.ts` | Signed requests (HMAC-SHA256), pacing per company, retries for reads, error classification. |
+| `src/netvisor/` | XML, values, and the domain modules: `master.ts`, `sales.ts`, `purchases.ts`, `ledger.ts`, `reports.ts`, `connection.ts`. |
+| `src/tools/table.ts` | The tool table. |
 | `src/transports/` | stdio and HTTP entry points; HTTP auth, origin and host checks. |
 | `src/gateway.ts` | Embeddable entry point (`./gateway` export). |
 | `src/config-env.ts` | Validated environment readers. |
@@ -250,7 +305,7 @@ The code is source-available under the [Functional Source License, Version 1.1, 
 In plain words:
 
 - **Allowed:** reading the code, running it, changing it, using it inside your own organisation (also commercially), using it for non-commercial education and research, and contributing changes back.
-- **Not allowed:** making it, or something built from it, available to others as a commercial product or service that competes with it, for netvisor a hosted service with the same functionality.
+- **Not allowed:** making it, or something built from it, available to others as a commercial product or service that competes with it, for example a hosted service with the same functionality.
 - **Becomes Apache-2.0:** each version is also licensed under the Apache License 2.0 from two years after it is released.
 
 The terms in [LICENSE](LICENSE) are what apply; this summary does not replace them.
