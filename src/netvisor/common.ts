@@ -99,3 +99,21 @@ export function dimensionNodes(dimensions: ReadonlyArray<{ name: string; item: s
     ],
   }));
 }
+
+/** The most rows a list tool returns; more are cut off and the answer says so. */
+export const LIST_LIMIT = 500;
+
+/**
+ * Caps a list. `truncated` is true when rows were cut off here, or when Netvisor returned a full page (pageSize rows)
+ * and so may have more. The note says how to get the rest; nothing is left out silently.
+ */
+export function limitRows<T>(rows: readonly T[], how: string, max = LIST_LIMIT, pageSize?: number) {
+  const truncated = rows.length > max || (pageSize !== undefined && rows.length >= pageSize);
+  const kept = rows.slice(0, max);
+  return {
+    rows: kept,
+    returned: kept.length,
+    truncated,
+    ...(truncated ? { truncatedNote: `There may be more than ${kept.length}. ${how}` } : {}),
+  };
+}

@@ -78,7 +78,7 @@ describe('profit_and_loss', () => {
   const voucher = (account: string, sum: string) =>
     `<Voucher><NetvisorKey>1</NetvisorKey><VoucherDate>1.2.2026</VoucherDate><VoucherLine><LineSum>${sum}</LineSum><AccountNumber>${account}</AccountNumber></VoucherLine><VoucherLine><LineSum>${sum.startsWith('-') ? sum.slice(1) : `-${sum}`}</LineSum><AccountNumber>1700</AccountNumber></VoucherLine></Voucher>`;
 
-  it('compares with the same months of the previous fiscal period, also after an 18-month first period', async () => {
+  it('compares with the same calendar period a year earlier, also after an 18-month fiscal period', async () => {
     const { gw, fetchImpl } = gateway({
       'GET accountingperiodlist.nv': {
         xml: ok(
@@ -94,8 +94,8 @@ describe('profit_and_loss', () => {
     const result = await gw.callTool('profit_and_loss', { fromDate: '2026-01-01', toDate: '2026-02-28' });
     expect(result.isError).toBeUndefined();
     const data = result.structuredContent as Record<string, any>;
-    // The previous period is 18 months long, so the same months lie 18 months back.
-    expect(data.comparison).toEqual({ from: '2024-07-01', to: '2024-08-31' });
+    // The previous fiscal period is 18 months long; the comparison is still January-February a year earlier.
+    expect(data.comparison).toEqual({ from: '2025-01-01', to: '2025-02-28' });
     expect(data.totals).toEqual({
       revenue: '1000.00',
       materialsAndServices: '300.00',
@@ -110,6 +110,12 @@ describe('profit_and_loss', () => {
     expect(calledUrls(fetchImpl).filter(u => u.includes('accountingledger'))[0]).toContain('accountnumberstart=3000&accountnumberend=9999');
   });
 });
+
+const voucherTypes = {
+  xml: ok(
+    '<VoucherTypeList><VoucherTypes><VoucherType><NetvisorKey>1</NetvisorKey><Abbreviation>MU</Abbreviation><Name>Muistiotosite</Name></VoucherType></VoucherTypes></VoucherTypeList>',
+  ),
+};
 
 describe('vouchers', () => {
   it('refuses lines that do not add up to zero, before anything is sent', async () => {
@@ -142,20 +148,21 @@ describe('vouchers', () => {
         { account: '1700', amount: '-100.00', dimensions: [{ name: 'Projekti', item: 'Alfa' }] },
       ],
     };
-    const dup = gateway({ 'GET accountingledger.nv': { xml: existing } });
+    const dup = gateway({ 'GET vouchertypelist.nv': voucherTypes, 'GET accountingledger.nv': { xml: existing } });
     const refused = await dup.gw.callTool('create_voucher', input);
     expect(refused.isError).toBe(true);
     expect(texts(refused)[0]).toMatch(/possible_duplicate.*Netvisor key 9/);
     expect(calledUrls(dup.fetchImpl).some(u => u.startsWith('POST'))).toBe(false);
 
     const fresh = gateway({
+      'GET vouchertypelist.nv': voucherTypes,
       'GET accountingledger.nv': { xml: ok('<Vouchers/>') },
       'POST accounting.nv': { xml: ok('<Replies><InsertedDataIdentifier>77</InsertedDataIdentifier></Replies>') },
     });
     const created = await fresh.gw.callTool('create_voucher', input);
     expect(created.structuredContent).toMatchObject({ created: true, netvisorKey: '77' });
     expect(postedBody(fresh.fetchImpl, 'accounting.nv')).toBe(
-      '<root><voucher><calculationmode>gross</calculationmode><voucherdate format="ansi">2026-02-01</voucherdate><description>Siirto</description><voucherclass>MU</voucherclass>' +
+      '<root><voucher><calculationmode>gross</calculationmode><voucherdate format="ansi">2026-02-01</voucherdate><description>Siirto</description><voucherclass>Muistiotosite</voucherclass>' +
         '<voucherline><linesum type="gross">100.00</linesum><description>Pankki</description><accountnumber>1910</accountnumber><vatpercent vatcode="NONE">0</vatpercent></voucherline>' +
         '<voucherline><linesum type="gross">-100.00</linesum><accountnumber>1700</accountnumber><vatpercent vatcode="NONE">0</vatpercent><dimension><dimensionname>Projekti</dimensionname><dimensionitem>Alfa</dimensionitem></dimension></voucherline></voucher></root>',
     );
@@ -216,7 +223,7 @@ describe('sales invoices', () => {
 
   it('are deleted only as drafts, checked right before', async () => {
     const invoice = (status: string, voucher = '') =>
-      ok(`<SalesInvoice><SalesInvoiceNetvisorKey>5</SalesInvoiceNetvisorKey><InvoiceStatus status="x">${status}</InvoiceStatus><InvoiceVoucher NetvisorKey="${voucher}">${voucher}</InvoiceVoucher></SalesInvoice>`);
+      ok(`<SalesInvoice><SalesInvoiceNetvisorKey>5</SalesInvoiceNetvisorKey><InvoiceStatus status="${status}">A label in the interface language</InvoiceStatus><InvoiceVoucher NetvisorKey="${voucher}">${voucher}</InvoiceVoucher></SalesInvoice>`);
     for (const [status, voucher] of [
       ['open', ''],
       ['unsent', '12'],
@@ -235,7 +242,7 @@ describe('sales invoices', () => {
 
   it('are credited with negative lines and matched to the invoice', async () => {
     const original = ok(
-      '<SalesInvoice><SalesInvoiceNetvisorKey>5</SalesInvoiceNetvisorKey><SalesInvoiceNumber>1005</SalesInvoiceNumber><InvoiceStatus status="x">open</InvoiceStatus>' +
+      '<SalesInvoice><SalesInvoiceNetvisorKey>5</SalesInvoiceNetvisorKey><SalesInvoiceNumber>1005</SalesInvoiceNumber><InvoiceStatus status="overdue">Due for payment</InvoiceStatus>' +
         '<InvoicingCustomerNetvisorKey>42</InvoicingCustomerNetvisorKey><InvoiceLines><InvoiceLine><SalesInvoiceProductLine>' +
         '<productidentifier type="customer">P-1</productidentifier><ProductName>Tuote</ProductName><ProductUnitPrice>10,00</ProductUnitPrice>' +
         '<ProductVatPercentage vatcode="KOMY">25,5</ProductVatPercentage><SalesInvoiceProductLineQuantity>2</SalesInvoiceProductLineQuantity>' +
@@ -243,6 +250,7 @@ describe('sales invoices', () => {
     );
     const { gw, fetchImpl } = gateway({
       'GET getsalesinvoice.nv': { xml: original },
+      'GET salesinvoicelist.nv': { xml: ok('<SalesInvoiceList/>') },
       'POST salesinvoice.nv': { xml: ok('<Replies><InsertedDataIdentifier>6</InsertedDataIdentifier></Replies>') },
       'POST matchcreditnote.nv': { xml: ok('<Replies><InsertedDataIdentifier>1</InsertedDataIdentifier></Replies>') },
     });
@@ -255,6 +263,44 @@ describe('sales invoices', () => {
       '<root><matchcreditnote><creditnotenetvisorkey>6</creditnotenetvisorkey><invoicenetvisorkey>5</invoicenetvisorkey></matchcreditnote></root>',
     );
   });
+
+  it('credit notes are refused when the same credit exists that day', async () => {
+    const original = ok(
+      '<SalesInvoice><SalesInvoiceNetvisorKey>5</SalesInvoiceNetvisorKey><InvoiceStatus status="open">Open</InvoiceStatus><InvoicingCustomerNetvisorKey>42</InvoicingCustomerNetvisorKey></SalesInvoice>',
+    );
+    const { gw, fetchImpl } = gateway({
+      'GET getsalesinvoice.nv': { xml: original },
+      'GET salesinvoicelist.nv': { xml: ok(`<SalesInvoiceList>${salesRow(6, 42, 'Alfa Oy', '2026-03-03', '-25,10')}</SalesInvoiceList>`) },
+    });
+    const result = await gw.callTool('create_credit_note', {
+      creditedInvoiceNetvisorKey: 5,
+      date: '2026-03-03',
+      lines: [{ productCode: 'P-1', quantity: '2', unitPrice: '10.00', vatPercent: '25.5' }],
+    });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toMatch(/possible_duplicate.*Netvisor key 6/);
+    expect(calledUrls(fetchImpl).some(u => u.startsWith('POST'))).toBe(false);
+  });
+
+  it('a credit note that is created but not matched comes back with its key', async () => {
+    const original = ok(
+      '<SalesInvoice><SalesInvoiceNetvisorKey>5</SalesInvoiceNetvisorKey><InvoiceStatus status="open">Open</InvoiceStatus><InvoicingCustomerNetvisorKey>42</InvoicingCustomerNetvisorKey></SalesInvoice>',
+    );
+    const { gw } = gateway({
+      'GET getsalesinvoice.nv': { xml: original },
+      'GET salesinvoicelist.nv': { xml: ok('<SalesInvoiceList/>') },
+      'POST salesinvoice.nv': { xml: ok('<Replies><InsertedDataIdentifier>6</InsertedDataIdentifier></Replies>') },
+      'POST matchcreditnote.nv': { status: 400, xml: failed('INVALID_DATA :: Data form incorrect:. something') },
+    });
+    const result = await gw.callTool('create_credit_note', {
+      creditedInvoiceNetvisorKey: 5,
+      date: '2026-03-03',
+      lines: [{ productCode: 'P-1', quantity: '1', unitPrice: '10.00', vatPercent: '25.5' }],
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ created: true, netvisorKey: '6', matchedToInvoice: false });
+    expect(String((result.structuredContent as Record<string, unknown>).next)).toMatch(/netvisor_match_credit_note; do not create it again/);
+  });
 });
 
 describe('bank details', () => {
@@ -265,7 +311,16 @@ describe('bank details', () => {
       'GET getcustomer.nv': { xml: ok('<Customer><CustomerBaseInformation><Name>Alfa Oy</Name></CustomerBaseInformation></Customer>') },
       'POST customer.nv': { xml: ok() },
     });
-    await gw.callTool('create_vendor', { name: 'Toimittaja Oy', businessId: '7654321-0', email: 'laskut@toimittaja.example' });
+    const created = await gw.callTool('create_vendor', {
+      name: 'Toimittaja Oy',
+      businessId: '7654321-0',
+      address: 'Esimerkkikatu 1',
+      postCode: '00100',
+      city: 'Helsinki',
+      country: 'FI',
+      email: 'laskut@toimittaja.example',
+    });
+    expect(created.isError).toBeUndefined();
     await gw.callTool('update_vendor', { netvisorKey: 3, comment: 'Uusi yhteyshenkilö' });
     await gw.callTool('update_customer', { netvisorKey: 4, comment: '' });
     const bodies = [postedBody(fetchImpl, 'vendor.nv', 0), postedBody(fetchImpl, 'vendor.nv', 1), postedBody(fetchImpl, 'customer.nv')];
@@ -338,5 +393,53 @@ describe('check_connection', () => {
     );
     const result = await gateway(routes).gw.callTool('check_connection', {});
     expect(result.structuredContent).toMatchObject({ connected: false, reason: 'resource_not_allowed' });
+  });
+});
+
+describe('long lists', () => {
+  it('split key lists by count and by address length', async () => {
+    const { keyChunks } = await import('../src/netvisor/purchases.js');
+    const keys = Array.from({ length: 1200 }, (_, i) => String(1_000_000 + i));
+    const chunks = keyChunks(keys);
+    expect(chunks.flat()).toEqual(keys);
+    for (const chunk of chunks) expect(chunk.join(',').length).toBeLessThanOrEqual(1500);
+    expect(keyChunks(['1', '2', '3'], 2)).toEqual([['1', '2'], ['3']]);
+  });
+
+  it('are cut off with a mark, never silently', async () => {
+    const many = Array.from({ length: 600 }, (_, i) => `<Customer><Netvisorkey>${i + 1}</Netvisorkey><Name>Asiakas ${i + 1}</Name></Customer>`).join('');
+    const { gw } = gateway({ 'GET customerlist.nv': { xml: ok(`<Customerlist>${many}</Customerlist>`) } });
+    const data = (await gw.callTool('list_customers', {})).structuredContent as Record<string, any>;
+    expect(data.customers).toHaveLength(500);
+    expect(data.truncated).toBe(true);
+    expect(data.truncatedNote).toMatch(/more than 500/);
+    const few = gateway({ 'GET customerlist.nv': { xml: ok('<Customerlist><Customer><Netvisorkey>1</Netvisorkey></Customer></Customerlist>') } });
+    const small = (await few.gw.callTool('list_customers', {})).structuredContent as Record<string, any>;
+    expect(small.truncated).toBe(false);
+    expect(small.truncatedNote).toBeUndefined();
+  });
+});
+
+describe('invoice_sales_orders', () => {
+  it('sends each customer once, by the customer\'s key, with every line and its delivery date', async () => {
+    const order = (key: number, customer: number, lineKey: number) =>
+      ok(
+        `<SalesInvoice><SalesInvoiceNetvisorKey>${key}</SalesInvoiceNetvisorKey><InvoiceStatus status="undelivered">Undelivered</InvoiceStatus>` +
+          `<InvoicingCustomerNetvisorKey>${customer}</InvoicingCustomerNetvisorKey><InvoiceLines><InvoiceLine><SalesInvoiceProductLine>` +
+          `<NetvisorKey>${lineKey}</NetvisorKey><SalesInvoiceProductLineQuantity>2</SalesInvoiceProductLineQuantity></SalesInvoiceProductLine></InvoiceLine></InvoiceLines></SalesInvoice>`,
+      );
+    const { gw, fetchImpl } = gateway({
+      'GET getorder.nv': url => ({ xml: url.searchParams.get('netvisorkey') === '7' ? order(7, 42, 70) : order(8, 42, 80) }),
+      'POST salesorderinvoicing.nv': {
+        xml: ok('<Replies><Reply><DeliveredSalesOrderProductLineCount>2</DeliveredSalesOrderProductLineCount><SalesInvoices><SalesInvoiceID>900</SalesInvoiceID></SalesInvoices></Reply></Replies>'),
+      },
+    });
+    const result = await gw.callTool('invoice_sales_orders', { orderNetvisorKeys: [7, 8], invoiceDate: '2026-03-02' });
+    expect(result.structuredContent).toMatchObject({ done: true, orders: 2, invoiceNetvisorKeys: ['900'] });
+    const line = (key: number) =>
+      `<invoicingproductline><netvisorkey>${key}</netvisorkey><deliverydate format="ansi">2026-03-02</deliverydate><deliveryamount ispostdelivery="false">2</deliveryamount></invoicingproductline>`;
+    expect(postedBody(fetchImpl, 'salesorderinvoicing.nv')).toBe(
+      `<root><salesorderinvoicing><invoicingcustomer><netvisorkey>42</netvisorkey><invoicedate format="ansi">2026-03-02</invoicedate><invoicingproductlines>${line(70)}${line(80)}</invoicingproductlines></invoicingcustomer></salesorderinvoicing></root>`,
+    );
   });
 });

@@ -1,6 +1,6 @@
 {
   "name": "mcp-server-netvisor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "mcpName": "io.github.borgels/mcp-server-netvisor",
   "description": "Unofficial MCP server for Visma Netvisor: customers, vendors, sales and purchase invoices, payments, vouchers, balances and overviews.",
   "type": "module",

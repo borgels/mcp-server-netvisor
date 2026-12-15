@@ -11,6 +11,7 @@ import {
   RefusedBeforeSending,
   shortText,
   vatPercent,
+  limitRows,
   withoutStatus,
 } from './common.js';
 import { asArray, el, field, group, textField, xmlDocument, type XmlNode } from './xml.js';
@@ -39,7 +40,8 @@ export async function listCustomers(client: UpstreamClient, input: { keyword?: s
     businessId: textField(c, 'OrganisationIdentifier'),
     group: textField(c, 'CustomerGroupName'),
   }));
-  return { customers, count: customers.length };
+  const { rows, ...limit } = limitRows(customers, 'Narrow it with keyword, email or changedSince.');
+  return { customers: rows, count: rows.length, ...limit };
 }
 
 export const getCustomersShape = {
@@ -244,14 +246,24 @@ const vendorFields = {
   comment: shortText(500).optional(),
 };
 
-export const createVendorShape = { ...vendorFields, allowDuplicate };
+/** Netvisor refuses a new vendor without its address, country and Business ID (tried in its test environment). */
+export const createVendorShape = {
+  ...vendorFields,
+  businessId: shortText(50).describe('Business ID (Y-tunnus) or other organisation id.'),
+  address: shortText(80).describe('Street address.'),
+  postCode: shortText(50),
+  city: shortText(50),
+  country: countryCode.describe('Two-letter country code, e.g. FI.'),
+  allowDuplicate,
+};
 export const updateVendorShape = { netvisorKey, ...updateFields(vendorFields) };
 
 type VendorInput = Partial<Record<keyof typeof vendorFields, string>>;
 
 /**
- * vendor.xsd, in its order. The vendor's bank accounts (vendorbankaccounts) are never sent: every element of the
- * schema is optional, so an edit leaves the accounts as they are, and no tool can add or change where money goes.
+ * vendor.xsd, in its order. The vendor's bank accounts (vendorbankaccounts) are never sent, so no tool can add or
+ * change where money goes. An edit without them leaves the vendor's bank accounts as they are: tried in Netvisor's
+ * test environment with a vendor that had one (changing the comment, the address and the name, and emptying a field).
  */
 function vendorXml(input: VendorInput): string {
   return xmlDocument(
@@ -327,12 +339,13 @@ export async function listProducts(client: UpstreamClient, input: { keyword?: st
     unitPrice: textField(p, 'UnitPrice'),
     unitGrossPrice: textField(p, 'UnitGrossPrice'),
   }));
-  return { products, count: products.length };
+  const { rows, ...limit } = limitRows(products, 'Narrow it with keyword.');
+  return { products: rows, count: rows.length, ...limit };
 }
 
 export const getProductsShape = {
   netvisorKeys: z.array(netvisorKey).min(1).max(100).optional().describe('Netvisor keys of the products.'),
-  codes: z.array(shortText(50)).min(1).max(100).optional().describe('Product codes.'),
+  codes: z.array(shortText(50)).min(1).max(20).optional().describe('Product codes (up to 20).'),
 };
 
 export function checkGetProducts(input: Record<string, unknown>): string | undefined {
@@ -514,3 +527,8 @@ export async function renameDimensionItem(client: UpstreamClient, input: { dimen
 /** Dimension input for lines, re-exported for the other modules. */
 export { dimensionInput, dimensionNodes };
 export type { XmlNode };
+
+/** Product groups (getproductgroups.nv), for the group of a new or changed product. */
+export async function listProductGroups(client: UpstreamClient) {
+  return withoutStatus(await client.get('getproductgroups.nv', { replyoptions: 'ProductGroupHierarchy' }));
+}

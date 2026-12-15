@@ -6,7 +6,7 @@ import { createNetvisorGateway, functionLabelProblems, netvisorServerInfo, netvi
 import { mcpToolResult, NETVISOR_TOOLS } from '../src/tools/netvisor.js';
 import { BASE, calledUrls, CREDS, failed, gateway, gatewayOptions, ok, stubFetch, texts } from './helpers.js';
 
-/** The 0.1.0 tools, by their stable names (see README). */
+/** The tools, by their stable names (see README): 0.1.0, and the two lookups added in 0.2.0. */
 const TOOLS_0_1_0 = [
   'check_connection',
   'list_customers', 'get_customers', 'create_customer', 'update_customer',
@@ -19,6 +19,7 @@ const TOOLS_0_1_0 = [
   'comment_purchase_invoice', 'list_purchase_payments',
   'list_vouchers', 'find_vouchers', 'create_voucher', 'list_accounts', 'get_account_balances', 'list_accounting_periods',
   'list_dimensions', 'create_dimension_item', 'rename_dimension_item', 'list_voucher_types', 'list_payment_terms',
+  'list_company_bank_accounts', 'list_product_groups',
   'receivables_overview', 'payables_overview', 'profit_and_loss',
 ];
 

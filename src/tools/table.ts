@@ -268,7 +268,7 @@ export const TOOL_TABLE: ToolDefinition[] = [
     annotations: CREATE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
     summary: 'Created a sales order.',
-    upstream: [read('salesinvoicelist.nv'), write('salesinvoice.nv')],
+    upstream: [read('salesinvoicelist.nv'), read('getcustomer.nv'), read('paymenttermlist.nv'), write('salesinvoice.nv')],
     // An order is none of the business functions; invoicing it is (netvisor_invoice_sales_orders).
     functions: [],
     handler: async (client, input) => sales.createSalesOrder(client, input as never),
@@ -276,13 +276,13 @@ export const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'netvisor_create_credit_note',
     title: 'Create Credit Note (Netvisor)',
-    description: `Credit a sent sales invoice in whole or in part: creates an open invoice with negative lines for the same customer and, by default, sets it against the invoice. Side effect: the customer's balance goes down. ${COMPANY} ${NO_RETRY_NOTE}`,
+    description: `Credit a sent sales invoice in whole or in part: creates an open invoice with negative lines for the same customer and, by default, sets it against the invoice. Side effect: the customer's balance goes down. Refused when the customer already has a document with the same total that day, unless allowDuplicate. If the credit note is created but the match fails, the answer has its key and says so: match it with netvisor_match_credit_note, never create it again. ${COMPANY} ${NO_RETRY_NOTE}`,
     inputShape: sales.createCreditNoteShape,
     annotations: CREATE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
     summary: 'Created a credit note.',
-    upstream: [read('getsalesinvoice.nv'), write('salesinvoice.nv'), write('matchcreditnote.nv')],
-    functions: ['credit_note.issue'],
+    upstream: [read('getsalesinvoice.nv'), read('salesinvoicelist.nv'), write('salesinvoice.nv'), write('matchcreditnote.nv')],
+    functions: ['credit_note.issue', 'payment.register'],
     handler: async (client, input) => sales.createCreditNote(client, input as never),
   }),
   defineTool({
@@ -300,14 +300,14 @@ export const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'netvisor_set_sales_invoice_status',
     title: 'Set Sales Invoice Status (Netvisor)',
-    description: `Change the status of up to 100 sales invoices (open, overdue, reminded, requested, collected, paid, creditloss). Netvisor creates a voucher for an invoice that has none. Not for a received payment: use netvisor_register_sales_payment. ${COMPANY} ${NO_RETRY_NOTE}`,
+    description: `Change the status of up to 100 sales invoices (open, overdue, reminded, requested, collected, paid, creditloss). "open" books an unsent invoice: Netvisor creates its voucher, and the invoice is not sent to the customer. "paid" and "creditloss" close the receivable without a payment. Not for a received payment: use netvisor_register_sales_payment. ${COMPANY} ${NO_RETRY_NOTE}`,
     inputShape: sales.setSalesInvoiceStatusShape,
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
     summary: 'Changed sales invoice status.',
     upstream: [write('updatesalesinvoicestatus.nv')],
-    // A status change is none of the business functions.
-    functions: [],
+    // "open" books an unsent invoice; "paid" and "creditloss" close a receivable.
+    functions: ['invoice.issue', 'payment.register'],
     handler: async (client, input) => sales.setSalesInvoiceStatus(client, input),
   }),
   defineTool({
@@ -500,7 +500,7 @@ export const TOOL_TABLE: ToolDefinition[] = [
     annotations: CREATE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
     summary: 'Created a voucher.',
-    upstream: [read('accountingledger.nv'), write('accounting.nv')],
+    upstream: [read('vouchertypelist.nv'), read('accountingledger.nv'), write('accounting.nv')],
     functions: ['ledger.post'],
     check: ledger.checkVoucher,
     handler: async (client, input) => ledger.createVoucher(client, input as never),
@@ -603,6 +603,31 @@ export const TOOL_TABLE: ToolDefinition[] = [
     functions: [],
     handler: async client => ledger.listPaymentTerms(client),
   }),
+  defineTool({
+    name: 'netvisor_list_company_bank_accounts',
+    title: 'List Company Bank Accounts (Netvisor)',
+    description:
+      'The company\'s own bank accounts with their ledger accounts: the payment methods for netvisor_register_sales_payment. Read only; no tool changes them.',
+    inputShape: {},
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Listed the company\'s bank accounts.',
+    upstream: [read('getbankaccounts.nv')],
+    functions: [],
+    handler: async client => ledger.listCompanyBankAccounts(client),
+  }),
+  defineTool({
+    name: 'netvisor_list_product_groups',
+    title: 'List Product Groups (Netvisor)',
+    description: 'The company\'s product groups, with their hierarchy: the groups to use for netvisor_create_product and netvisor_update_product.',
+    inputShape: {},
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Listed product groups.',
+    upstream: [read('getproductgroups.nv')],
+    functions: [],
+    handler: async client => master.listProductGroups(client),
+  }),
 
   // -------------------------------------------------------------------------------------------- overviews
   defineTool({
@@ -636,7 +661,7 @@ export const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'netvisor_profit_and_loss',
     title: 'Profit and Loss (Netvisor)',
-    description: `Income statement for a period from the ledger, by account and in groups, compared with the same months of the previous fiscal period. Default: the current fiscal period to date. ${fiscalNote}`,
+    description: `Income statement for a period from the ledger, by account and in groups, compared with the same calendar period a year earlier. Default: the current fiscal period (which may be up to 18 months) to date. ${fiscalNote}`,
     inputShape: reports.profitAndLossShape,
     outputShape: reports.profitAndLossOutputShape,
     annotations: READ_TOOL_ANNOTATIONS,

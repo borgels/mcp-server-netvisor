@@ -1,6 +1,6 @@
 import { z } from 'zod/v4';
 import type { UpstreamClient } from './client.js';
-import { isoDate, netvisorKey, RefusedBeforeSending, shortText, withoutStatus } from './common.js';
+import { isoDate, netvisorKey, RefusedBeforeSending, shortText, withoutStatus, limitRows, LIST_LIMIT } from './common.js';
 import { nvBoolean, nvDate, nvDecimal } from './values.js';
 import { asArray, el, field, group, textField, xmlDocument } from './xml.js';
 
@@ -58,7 +58,8 @@ export async function listPurchaseInvoiceRows(client: UpstreamClient, input: Lis
 
 export async function listPurchaseInvoices(client: UpstreamClient, input: ListPurchaseInvoicesInput) {
   const rows = await listPurchaseInvoiceRows(client, input);
-  return { currency: 'EUR', invoices: rows, count: rows.length };
+  const { rows: kept, ...limit } = limitRows(rows, 'Narrow the dates or status.', LIST_LIMIT, 500);
+  return { currency: 'EUR', invoices: kept, count: kept.length, ...limit };
 }
 
 export const getPurchaseInvoiceShape = {
@@ -110,11 +111,32 @@ export function purchaseInvoiceDetail(invoice: unknown): PurchaseInvoiceDetail {
   };
 }
 
+/**
+ * Splits keys into lists for a query string: at most 500 keys (Netvisor's limit) and at most KEY_LIST_CHARS
+ * characters, so the address stays well under the length servers and proxies accept.
+ */
+export const KEY_LIST_CHARS = 1500;
+export function keyChunks(keys: readonly string[], maxKeys = 500, maxChars = KEY_LIST_CHARS): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let length = 0;
+  for (const key of keys) {
+    const added = key.length + (current.length ? 1 : 0);
+    if (current.length && (current.length >= maxKeys || length + added > maxChars)) {
+      chunks.push(current);
+      current = [];
+      length = 0;
+    }
+    length += key.length + (current.length ? 1 : 0);
+    current.push(key);
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
 export async function purchaseInvoiceDetails(client: UpstreamClient, keys: readonly string[]): Promise<PurchaseInvoiceDetail[]> {
   const out: PurchaseInvoiceDetail[] = [];
-  for (let i = 0; i < keys.length; i += 500) {
-    const chunk = keys.slice(i, i + 500);
-    if (chunk.length === 0) continue;
+  for (const chunk of keyChunks(keys)) {
     const answer = await client.get(
       'getpurchaseinvoice.nv',
       chunk.length === 1 ? { netvisorkey: chunk[0], omitattachments: 'true' } : { netvisorkeylist: chunk.join(','), omitattachments: 'true' },

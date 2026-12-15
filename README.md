@@ -20,20 +20,21 @@ Names are stable. Over MCP each tool has the prefix `netvisor_`; in the gateway 
 | `list_customers`, `get_customers` | read | Customers, and up to 500 customer cards. |
 | `create_customer`, `update_customer` | write | Create or change a customer. Refuses a duplicate by Business ID, code or name. Never sets bank details. |
 | `list_vendors`, `get_vendors` | read | Vendors (suppliers), and their cards. |
-| `create_vendor`, `update_vendor` | write | Create or change a vendor. Never sets or changes the vendor's bank accounts. |
-| `list_products`, `get_products` | read | Products, and their cards. |
+| `create_vendor`, `update_vendor` | write | Create (name, address, country and Business ID required) or change a vendor. Never sets or changes the vendor's bank accounts; an edit leaves them as they are (tried in Netvisor's test environment). |
+| `list_products`, `get_products`, `list_product_groups` | read | Products, their cards, and the product groups. |
 | `create_product`, `update_product` | write | Create or change a product. |
 | `list_sales_invoices`, `get_sales_invoice`, `get_sales_order` | read | Sales invoices, drafts and orders with filters; one invoice or order with lines. |
 | `create_sales_invoice` | write | A new sales invoice, created unsent (Netvisor sends it only when a user does). Uses the customer's default payment term when none is given. |
 | `create_sales_order` | write | A new sales order. |
-| `create_credit_note`, `match_credit_note` | write | Credit an invoice in full or in part (negative lines), and match a credit note to the invoice. |
-| `set_sales_invoice_status`, `set_sales_order_status` | write | Change the status of an invoice or order. |
+| `create_credit_note`, `match_credit_note` | write | Credit an invoice in full or in part (negative lines), and match a credit note to the invoice. Refuses the same credit twice; if the match fails, the answer has the credit note's key. |
+| `set_sales_invoice_status`, `set_sales_order_status` | write | Change the status of an invoice or order. For an invoice, "open" books it without sending it, and "paid" and "creditloss" close the receivable. |
 | `delete_sales_draft` | write | Delete an unsent invoice without a voucher, or an undelivered order; checked right before. |
-| `invoice_sales_orders` | write | Turn delivered orders into invoices. |
+| `invoice_sales_orders` | write | Turn orders into invoices (unsent), one per customer. |
 | `list_sales_payments` | read | Payments received. |
 | `register_sales_payment`, `match_sales_payment` | write | Record a payment received for a sales invoice in the books, and match a payment to an invoice. Moves no money. |
+| `list_company_bank_accounts` | read | The company's own bank accounts: the payment methods for a received payment. |
 | `list_purchase_invoices`, `get_purchase_invoice` | read | Purchase invoices with filters; one with lines, payment information and handling history. |
-| `review_purchase_invoice` | write | Mark a purchase invoice reviewed (checked) or rejected in Netvisor's circulation. |
+| `review_purchase_invoice` | write | Mark a purchase invoice reviewed (checked) or rejected in Netvisor's circulation. The integration user must be on the invoice's circulation list. |
 | `approve_purchase_invoice` | write, **moves money** | Approve a purchase invoice for payment. The payment itself is still made in Netvisor or the bank, to the payee on the invoice. |
 | `comment_purchase_invoice` | write | Add a comment to a purchase invoice. |
 | `list_purchase_payments` | read | Outgoing payments. |
@@ -45,7 +46,9 @@ Names are stable. Over MCP each tool has the prefix `netvisor_`; in the gateway 
 | `list_voucher_types`, `list_payment_terms` | read | Voucher types and payment terms. |
 | `receivables_overview` | read | What customers owe: total open and overdue, ageing, per customer, most overdue invoices. |
 | `payables_overview` | read | Unpaid purchase invoices: waiting for review, reviewed, approved for payment, overdue and due soon. |
-| `profit_and_loss` | read | Income statement for a period from the ledger, compared with the same months of the previous fiscal period (fiscal periods may be up to 18 months). |
+| `profit_and_loss` | read | Income statement for a period from the ledger, compared with the same calendar period a year earlier. The default period is the current fiscal period to date (fiscal periods may be up to 18 months). |
+
+Lists return at most 500 rows (the chart of accounts 2000) and say so with `truncated: true` and a note on how to narrow the list; nothing is left out silently.
 
 The tool that moves money is marked in the catalog (`movesMoney: true`, `requiresConfirmation: true`, function `payment.approve`) and its description starts with "MOVES MONEY". No tool can choose or change who receives money: no tool sets bank details, and there is no tool that creates a payment.
 
@@ -256,7 +259,7 @@ on as the API returned them.
 - **Writes are off by default.** Write tools are annotated so clients can ask for confirmation. Read-only tools get a client that refuses POST requests. When `NETVISOR_AUDIT_LOG` is set, a write tool does not run unless its start record is written.
 - **No money to a new payee.** No tool sets or changes bank details for a vendor or customer, and no tool creates a payment. Approving a purchase invoice for payment is marked as moving money.
 - **Nothing booked is deleted.** Only a draft (an unsent sales invoice without a voucher, or an undelivered order) can be deleted, and its status is read right before.
-- **Duplicate guards.** Netvisor has no idempotency key, so before a create the server looks for the same record (same customer, date and total for an invoice; same date, text and lines for a voucher; same Business ID, code or name for a customer, vendor or product) and refuses with the key of the one it found, unless `allowDuplicate` is set. Creates and other changes are never retried automatically.
+- **Duplicate guards.** Netvisor has no idempotency key, so before a create the server looks for the same record (same customer, date and total for an invoice; same date, text and lines for a voucher; same Business ID, code or name for a customer, vendor or product) and refuses with the key of the one it found, unless `allowDuplicate` is set. Creates and other changes are never retried automatically, and a change that timed out says that it may have been carried out.
 - **No answers are kept.** What Netvisor answers is passed on to the caller and never stored or cached: every call asks Netvisor again. The conformance test flags a cache in `src/`.
 - **Upstream content is untrusted input.** Data returned by Netvisor may be written by anyone with access to the company. XML with a document type declaration is refused unread.
 - **The keys stay with Netvisor's origin and are never sent.** Requests are signed with HMAC-SHA256 (the keys themselves never leave the process), redirects are never followed, the base URL must be `https` on `netvisor.fi`, and error messages and audit records are redacted and size-capped. See the threat model above.
@@ -274,7 +277,7 @@ npm test
 npm run build
 ```
 
-`scripts/live-probe.ts` runs the connection check, every read tool and two changes that are set back (a customer comment, a draft invoice that is deleted) against a company, normally in Netvisor's test environment. It prints only tool names, ok or the error, and list sizes.
+`scripts/live-probe.ts` runs the connection check, every read tool and every change tool once against a company, which should be one in Netvisor's test environment: it creates records named "Duks probe" and sets back what Netvisor allows (renames, comments emptied, drafts deleted, a voucher reversed, an invoice credited). It does not approve anything for payment. It prints only tool names, ok or the error, and list sizes.
 
 `test/conformance.test.ts` checks the baseline shared by all servers built from this template: license, Node versions, strict type checking, CI steps and pinned actions, Dependabot, README sections, changelog, no answer cache, and a title, risk level and input schema for every tool in the catalog. It is the same file in every server; change it in the template, never in a server.
 

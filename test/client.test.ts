@@ -264,3 +264,14 @@ describe('the read-only view', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+describe('a timeout', () => {
+  it('on a change says it may have been carried out', async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    });
+    const client = makeClient(fetchImpl, { maxAttempts: 1 });
+    await expect(client.post('customer.nv', '<root/>')).rejects.toThrow(/may have been carried out/);
+    await expect(client.get('customerlist.nv')).rejects.not.toThrow(/may have been carried out/);
+  });
+});

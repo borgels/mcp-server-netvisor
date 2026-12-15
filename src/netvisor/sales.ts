@@ -14,9 +14,11 @@ import {
   shortText,
   vatCode,
   vatPercent,
+  limitRows,
+  LIST_LIMIT,
   withoutStatus,
 } from './common.js';
-import { fromCents, nvDate, nvDecimal, toCents, toNvAmount } from './values.js';
+import { fromCents, nvDate, nvDecimal, toCents, toNvAmount, todayInFinland } from './values.js';
 import { asArray, el, field, group, textField, textValue, xmlDocument, type XmlNode } from './xml.js';
 
 /** Sales invoices, sales orders, credit notes and sales payments. */
@@ -101,7 +103,8 @@ export async function listSalesInvoiceRows(client: UpstreamClient, input: ListSa
 
 export async function listSalesInvoices(client: UpstreamClient, input: ListSalesInvoicesInput) {
   const rows = await listSalesInvoiceRows(client, input);
-  return { kind: input.kind ?? 'invoices', currency: 'EUR', invoices: rows, count: rows.length };
+  const { rows: kept, ...limit } = limitRows(rows, 'Narrow the dates or status, or page on with aboveNetvisorKey set to the largest key returned.', LIST_LIMIT, 500);
+  return { kind: input.kind ?? 'invoices', currency: 'EUR', invoices: kept, count: kept.length, ...limit };
 }
 
 export const getSalesInvoiceShape = {
@@ -179,6 +182,7 @@ export const createCreditNoteShape = {
     .describe('Lines to credit, with positive quantities. Left out: the whole invoice is credited, line by line.'),
   reason: shortText(500).optional().describe('Why it is credited; printed before the lines.'),
   matchToInvoice: z.boolean().optional().describe('Also set the credit note against the invoice (default true).'),
+  allowDuplicate,
 };
 
 export type CreateSalesInvoiceInput = {
@@ -326,7 +330,11 @@ export async function createSalesOrder(client: UpstreamClient, input: CreateSale
   const total = linesGrossCents(input.lines);
   await refuseSameDocument(client, input, 'orders', total);
   const { allowDuplicate: _ignored, ...rest } = input;
-  const answer = await client.post('salesinvoice.nv', salesInvoiceXml(rest, { type: 'order', status: 'undelivered' }), { method: 'add' });
+  // An order needs a due date or a payment term as an invoice does (tried in Netvisor's test environment).
+  const paymentTermKey = await defaultPaymentTerm(client, input);
+  const answer = await client.post('salesinvoice.nv', salesInvoiceXml(rest, { type: 'order', status: 'undelivered', paymentTermKey }), {
+    method: 'add',
+  });
   return { created: true, netvisorKey: insertedKey(answer), status: 'undelivered', total: fromCents(total), currency: 'EUR' };
 }
 
@@ -355,24 +363,57 @@ function linesOf(invoice: unknown): SalesLineInput[] {
 }
 
 /**
+ * The status of an invoice or order read with getsalesinvoice.nv or getorder.nv. The element's text is a label in the
+ * interface language ("Due for payment"); the `status` attribute holds the status itself (unsent, open, overdue, ...).
+ */
+export function documentStatus(doc: unknown): string | null {
+  const node = field(doc, 'InvoiceStatus');
+  const attribute = textField(node, 'status');
+  return (attribute ?? textValue(node))?.trim().toLowerCase() || null;
+}
+
+/**
  * A credit note is a sales invoice with negative quantities (Netvisor has no separate credit note resource). It is
  * created open, as the credit of a sent invoice is, and by default set against the invoice with matchcreditnote.nv.
  */
 export async function createCreditNote(
   client: UpstreamClient,
-  input: { creditedInvoiceNetvisorKey: number; date: string; lines?: SalesLineInput[]; reason?: string; matchToInvoice?: boolean },
+  input: {
+    creditedInvoiceNetvisorKey: number;
+    date: string;
+    lines?: SalesLineInput[];
+    reason?: string;
+    matchToInvoice?: boolean;
+    allowDuplicate?: boolean;
+  },
 ) {
   const original = field(await getSalesInvoice(client, { netvisorKey: input.creditedInvoiceNetvisorKey }), 'SalesInvoice');
   const customer = Number(textField(original, 'InvoicingCustomerNetvisorKey'));
   if (!Number.isInteger(customer) || customer <= 0) {
     throw new RefusedBeforeSending('not_found', 'the customer of the invoice could not be read.');
   }
-  const status = textValue(field(original, 'InvoiceStatus'));
-  if (status === 'unsent') {
+  if (documentStatus(original) === 'unsent') {
     throw new RefusedBeforeSending('invoice_unsent', 'the invoice has not been sent; change or delete it instead of crediting it.');
   }
   const lines = input.lines ?? linesOf(original);
   const number = textField(original, 'SalesInvoiceNumber');
+  const totalCents = linesGrossCents(lines, -1n);
+  if (!input.allowDuplicate) {
+    // The same credit for the same customer on the same day: a repeated call, most likely after a timeout.
+    const sameDay = await listSalesInvoiceRows(client, {
+      kind: 'invoices_and_drafts',
+      customerNetvisorKey: customer,
+      fromDate: input.date,
+      toDate: input.date,
+    });
+    const found = sameDay.find(row => row.total !== null && toCents(row.total) === totalCents);
+    if (found) {
+      throw new RefusedBeforeSending(
+        'possible_duplicate',
+        `the customer already has an invoice or credit note of ${fromCents(totalCents)} EUR dated ${input.date} (Netvisor key ${found.netvisorKey}). Check it; set allowDuplicate to create another.`,
+      );
+    }
+  }
   const answer = await client.post(
     'salesinvoice.nv',
     salesInvoiceXml(
@@ -388,17 +429,28 @@ export async function createCreditNote(
     { method: 'add' },
   );
   const key = insertedKey(answer);
-  let matched = false;
-  if (key && input.matchToInvoice !== false) {
+  const result = { created: true, netvisorKey: key, total: fromCents(totalCents), currency: 'EUR' };
+  if (!key || input.matchToInvoice === false) {
+    return { ...result, matchedToInvoice: false };
+  }
+  try {
     await client.post(
       'matchcreditnote.nv',
       xmlDocument(
         group('matchcreditnote', [el('creditnotenetvisorkey', key), el('invoicenetvisorkey', input.creditedInvoiceNetvisorKey)]),
       ),
     );
-    matched = true;
+  } catch (error) {
+    // The credit note exists. Say so with its key, so it is matched with netvisor_match_credit_note and not created again.
+    const why = error instanceof Error ? error.message : 'unknown error';
+    return {
+      ...result,
+      matchedToInvoice: false,
+      matchError: why,
+      next: `The credit note was created (Netvisor key ${key}) but not matched to the invoice. Match it with netvisor_match_credit_note; do not create it again.`,
+    };
   }
-  return { created: true, netvisorKey: key, matchedToInvoice: matched, total: fromCents(linesGrossCents(lines, -1n)), currency: 'EUR' };
+  return { ...result, matchedToInvoice: true };
 }
 
 export const matchCreditNoteShape = {
@@ -426,7 +478,9 @@ export const setSalesInvoiceStatusShape = {
   netvisorKeys: z.array(netvisorKey).min(1).max(100).describe('The sales invoices.'),
   status: z
     .enum(['open', 'overdue', 'reminded', 'requested', 'collected', 'paid', 'creditloss'])
-    .describe('New status. paid and creditloss close the invoice without a payment; a received payment is registered with netvisor_register_sales_payment instead.'),
+    .describe(
+      'New status. open books an unsent invoice (creates its voucher) without sending it to the customer. paid and creditloss close the receivable without a payment; a received payment is registered with netvisor_register_sales_payment instead.',
+    ),
 };
 
 export async function setSalesInvoiceStatus(client: UpstreamClient, input: { netvisorKeys: number[]; status: string }) {
@@ -473,7 +527,7 @@ export async function deleteSalesInvoice(client: UpstreamClient, input: { netvis
   if (!textField(doc, 'SalesInvoiceNetvisorKey')) {
     throw new RefusedBeforeSending('not_found', `no sales ${input.kind} with Netvisor key ${input.netvisorKey}.`);
   }
-  const status = textValue(field(doc, 'InvoiceStatus'))?.toLowerCase() ?? null;
+  const status = documentStatus(doc);
   const voucher = textValue(field(doc, 'InvoiceVoucher')) ?? textField(field(doc, 'InvoiceVoucher'), 'NetvisorKey');
   if (input.kind === 'invoice' && (status !== 'unsent' || voucher)) {
     throw new RefusedBeforeSending(
@@ -491,23 +545,34 @@ export async function deleteSalesInvoice(client: UpstreamClient, input: { netvis
 export const invoiceSalesOrdersShape = {
   orderNetvisorKeys: z.array(netvisorKey).min(1).max(50).describe('The sales orders to invoice.'),
   invoiceDate: isoDate.optional().describe('Invoice date; default today.'),
+  deliveryDate: isoDate.optional().describe('Delivery date of the lines; default the invoice date, or today.'),
   deliveryOnly: z.boolean().optional().describe('Only mark them delivered, without an invoice.'),
 };
 
 /**
- * salesorderinvoicing.nv: each order (`invoicingcustomer`, by the order's Netvisor key) with every product line
- * delivered in full. The lines and their quantities are read from the order right before (getorder.nv).
+ * salesorderinvoicing.nv: one `invoicingcustomer` per customer (by the customer's Netvisor key), with every product
+ * line of that customer's orders delivered in full (by the line's Netvisor key). The orders, their customers and lines
+ * are read right before (getorder.nv). Tried in Netvisor's test environment.
  */
 export async function invoiceSalesOrders(
   client: UpstreamClient,
-  input: { orderNetvisorKeys: number[]; invoiceDate?: string; deliveryOnly?: boolean },
+  input: { orderNetvisorKeys: number[]; invoiceDate?: string; deliveryDate?: string; deliveryOnly?: boolean },
 ) {
   const keys = [...new Set(input.orderNetvisorKeys)];
-  const orders: XmlNode[] = [];
+  const deliveryDate = input.deliveryDate ?? input.invoiceDate ?? todayInFinland();
+  const byCustomer = new Map<string, XmlNode[]>();
   for (const key of keys) {
     const order = field(await client.get('getorder.nv', { netvisorkey: key }), 'SalesInvoice');
     if (!textField(order, 'SalesInvoiceNetvisorKey')) {
       throw new RefusedBeforeSending('not_found', `no sales order with Netvisor key ${key}.`);
+    }
+    const status = documentStatus(order);
+    if (status && status !== 'undelivered' && status !== 'delivered') {
+      throw new RefusedBeforeSending('not_open', `order ${key} has status ${status}; only an undelivered or delivered order is invoiced.`);
+    }
+    const customer = textField(order, 'InvoicingCustomerNetvisorKey');
+    if (!customer) {
+      throw new RefusedBeforeSending('not_found', `the customer of order ${key} could not be read.`);
     }
     const lines = asArray(field(field(field(order, 'InvoiceLines'), 'InvoiceLine'), 'SalesInvoiceProductLine'));
     const lineNodes = lines.map(line => {
@@ -516,23 +581,39 @@ export async function invoiceSalesOrders(
       if (!lineKey || !/^-?\d+(\.\d+)?$/.test(quantity)) {
         throw new RefusedBeforeSending('lines_unreadable', `the lines of order ${key} could not be read.`);
       }
-      return group('invoicingproductline', [el('netvisorkey', lineKey), el('deliveryamount', quantity, { ispostdelivery: 'false' })])!;
+      // Netvisor needs the delivery date of each line (it refuses the request without one).
+      return group('invoicingproductline', [
+        el('netvisorkey', lineKey),
+        el('deliverydate', deliveryDate, { format: 'ansi' }),
+        el('deliveryamount', quantity, { ispostdelivery: 'false' }),
+      ])!;
     });
     if (lineNodes.length === 0) {
       throw new RefusedBeforeSending('no_lines', `order ${key} has no product lines.`);
     }
-    orders.push(
+    byCustomer.set(customer, [...(byCustomer.get(customer) ?? []), ...lineNodes]);
+  }
+  const customers = [...byCustomer].map(
+    ([customer, lineNodes]) =>
       group('invoicingcustomer', [
-        el('netvisorkey', key),
+        el('netvisorkey', customer),
         el('invoicedate', input.invoiceDate, { format: 'ansi' }),
         group('invoicingproductlines', lineNodes),
       ])!,
-    );
-  }
-  const answer = await client.post('salesorderinvoicing.nv', xmlDocument(group('salesorderinvoicing', orders)), {
+  );
+  const answer = await client.post('salesorderinvoicing.nv', xmlDocument(group('salesorderinvoicing', customers)), {
     method: input.deliveryOnly ? 'deliveryonly' : 'billanddelivery',
   });
-  return { done: true, orders: keys.length, invoiceNetvisorKeys: insertedKeys(answer), answer: withoutStatus(answer) };
+  // The answer: Replies/Reply with line counts and SalesInvoices/SalesInvoiceID per new invoice.
+  const replies = asArray(field(field(answer, 'Replies'), 'Reply'));
+  const invoiceKeys = replies.flatMap(r => asArray(field(field(r, 'SalesInvoices'), 'SalesInvoiceID')).map(v => textValue(v)).filter(Boolean));
+  return {
+    done: true,
+    orders: keys.length,
+    invoiceNetvisorKeys: invoiceKeys,
+    invoicesNote: input.deliveryOnly ? null : 'The new invoices are unsent: Netvisor sends them only when a user does.',
+    answer: withoutStatus(answer),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -570,7 +651,8 @@ export async function listSalesPayments(
     paymentAccount: textField(p, 'PaymentAccountName'),
     voucherNetvisorKey: textField(p, 'VoucherID'),
   }));
-  return { currency: 'EUR', payments, count: payments.length };
+  const { rows, ...limit } = limitRows(payments, 'Narrow the dates.');
+  return { currency: 'EUR', payments: rows, count: rows.length, ...limit };
 }
 
 export const registerSalesPaymentShape = {
@@ -579,7 +661,7 @@ export const registerSalesPaymentShape = {
   paymentDate: isoDate,
   payerName: shortText(250).describe('Who paid (as on the bank statement).'),
   paymentMethod: shortText(100).describe(
-    'Where the money came in: the name of a payment method in Netvisor, or the IBAN of the company\'s own bank account (with paymentMethodType bankaccount). It must exist in Netvisor.',
+    'Where the money came in: the name of a payment method in Netvisor, or the IBAN of the company\'s own bank account (with paymentMethodType bankaccount). It must exist in Netvisor: the company\'s bank accounts are listed by netvisor_list_company_bank_accounts.',
   ),
   paymentMethodType: z.enum(['alternative', 'bankaccount']).optional().describe('alternative (default): paymentMethod is a payment method name; bankaccount: it is the IBAN of the company\'s own account.'),
   allowDuplicate,
@@ -620,7 +702,8 @@ export async function registerSalesPayment(
     xmlDocument(
       group('salespayment', [
         el('sum', toNvAmount(input.amount), { currency: 'EUR' }),
-        el('paymentdate', input.paymentDate, { format: 'ansi' }),
+        // salespayment.dtd allows no format attribute here: the date goes as a bare ISO 8601 date.
+        el('paymentdate', input.paymentDate),
         el('targetidentifier', input.invoiceNetvisorKey, { type: 'netvisor', targettype: 'invoice' }),
         el('sourcename', input.payerName),
         el('paymentmethod', input.paymentMethod, { type: input.paymentMethodType ?? 'alternative' }),

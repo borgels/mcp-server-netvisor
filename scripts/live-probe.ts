@@ -110,5 +110,127 @@ if (firstCustomer && product) {
   }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Every other change, once, set back where Netvisor lets it be. Records made here are named "Duks probe" so a rerun
+// finds them again; the duplicate guards refuse a second one, and the probe then uses the one it finds.
+
+const PROBE = 'Duks probe';
+const notes: string[] = [];
+/** The first string value found under a key, anywhere in an answer. */
+function firstText(value: unknown, key: string): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k.toLowerCase() === key.toLowerCase() && typeof v === 'string' && v) return v;
+    if (k.toLowerCase() === key.toLowerCase() && v && typeof v === 'object' && typeof (v as any).value === 'string') return (v as any).value;
+    const found = firstText(v, key);
+    if (found) return found;
+  }
+  return undefined;
+}
+const keyFromRefusal = (r: GatewayToolResult) => /Netvisor key (\d+)/.exec(r.content[0]?.text ?? '')?.[1];
+async function createOrReuse(name: string, input: Record<string, unknown>): Promise<string | undefined> {
+  const r = await gw.callTool(name, input as never, { caller: 'live-probe' });
+  if (!r.isError) {
+    console.log(`${name.padEnd(28)} ok`);
+    return data(r).netvisorKey;
+  }
+  const reused = keyFromRefusal(r);
+  console.log(`${name.padEnd(28)} ${reused ? 'refused as duplicate (guard works), reusing' : 'ERROR ' + (r.content[0]?.text ?? '').slice(0, 160)}`);
+  if (!reused) failures.push(name);
+  return reused;
+}
+
+// Customer and vendor: created once (Netvisor's API cannot delete them), then changed and changed back.
+const probeCustomer = await createOrReuse('create_customer', { name: `${PROBE} customer`, businessId: '0000000-0', streetAddress: 'Testikatu 1', postCode: '00100', city: 'Helsinki', country: 'FI' });
+const probeVendor = await createOrReuse('create_vendor', { name: `${PROBE} vendor`, businessId: '0000000-0', address: 'Testikatu 1', postCode: '00100', city: 'Helsinki', country: 'FI' });
+if (probeVendor) {
+  await call('update_vendor', { netvisorKey: Number(probeVendor), comment: 'changed by the probe' });
+  await call('update_vendor', { netvisorKey: Number(probeVendor), comment: '' });
+}
+
+// Product: created once, renamed and renamed back.
+const groups = data(await call('list_product_groups'));
+await call('list_company_bank_accounts');
+const groupName = firstText(groups, 'Translation');
+let probeProduct: string | undefined;
+if (groupName) {
+  probeProduct = await createOrReuse('create_product', { name: `${PROBE} product`, code: 'DUKS-PROBE', group: groupName, unitPrice: '1.00', defaultVatPercent: '25.5' });
+  if (probeProduct) {
+    await call('update_product', { netvisorKey: Number(probeProduct), name: `${PROBE} product (renamed)` });
+    await call('update_product', { netvisorKey: Number(probeProduct), name: `${PROBE} product` });
+  }
+} else notes.push('create_product: no product group found');
+
+// Dimension item: added once, renamed and renamed back.
+const dimensions = data(await gw.callTool('list_dimensions', {}));
+const dimensionName = firstText(dimensions, 'Name') ?? 'Projekti';
+{
+  const r = await gw.callTool('create_dimension_item', { dimension: dimensionName, item: `${PROBE} item` }, { caller: 'live-probe' });
+  console.log(`${'create_dimension_item'.padEnd(28)} ${r.isError ? 'ERROR ' + (r.content[0]?.text ?? '').slice(0, 160) : 'ok'}`);
+  if (r.isError && !(r.content[0]?.text ?? '').includes('reason=not_found')) failures.push('create_dimension_item');
+  if (r.isError) notes.push(`create_dimension_item failed: the dimension "${dimensionName}" must exist in Netvisor (none is set up in this company?)`);
+  const renamed = r.isError ? undefined : await call('rename_dimension_item', { dimension: dimensionName, item: `${PROBE} item`, newItem: `${PROBE} item (renamed)` });
+  if (renamed && !renamed.isError) await call('rename_dimension_item', { dimension: dimensionName, item: `${PROBE} item (renamed)`, newItem: `${PROBE} item` });
+}
+
+// Voucher: posted and reversed with the opposite voucher.
+const accounts = data(await gw.callTool('list_accounts', {})).accounts as Array<{ number: string; type: string }>;
+const pair = accounts.filter(a => /^19\d\d$/.test(a.number)).slice(0, 2);
+const voucherType = firstText(data(await gw.callTool('list_voucher_types', {})), 'abbreviation');
+if (pair.length === 2 && voucherType) {
+  const today = new Date().toISOString().slice(0, 10);
+  const v = await call('create_voucher', { date: today, voucherType, description: `${PROBE} voucher`, lines: [{ account: pair[0]!.number, amount: '1.00' }, { account: pair[1]!.number, amount: '-1.00' }], allowDuplicate: true });
+  if (!v.isError) await call('create_voucher', { date: today, voucherType, description: `${PROBE} voucher reversed`, lines: [{ account: pair[0]!.number, amount: '-1.00' }, { account: pair[1]!.number, amount: '1.00' }], allowDuplicate: true });
+} else notes.push('create_voucher: no two 19xx accounts or no voucher type');
+
+// Sales: an order invoiced and the invoice deleted; an invoice booked, paid and credited.
+const productCode = 'DUKS-PROBE';
+const customerKey = probeCustomer ? Number(probeCustomer) : firstCustomer;
+const today = new Date().toISOString().slice(0, 10);
+const line = { productCode, quantity: '1', unitPrice: '1.00', vatPercent: '25.5' };
+if (customerKey && probeProduct) {
+  const order = data(await call('create_sales_order', { customerNetvisorKey: customerKey, date: today, lines: [line], allowDuplicate: true }));
+  if (order.netvisorKey) {
+    await call('set_sales_order_status', { netvisorKeys: [Number(order.netvisorKey)], status: 'delivered' });
+    await call('set_sales_order_status', { netvisorKeys: [Number(order.netvisorKey)], status: 'undelivered' });
+    const billed = data(await call('invoice_sales_orders', { orderNetvisorKeys: [Number(order.netvisorKey)], invoiceDate: today }));
+    for (const k of (billed.invoiceNetvisorKeys ?? []) as string[]) await call('delete_sales_draft', { netvisorKey: Number(k), kind: 'invoice' });
+    await call('set_sales_order_status', { netvisorKeys: [Number(order.netvisorKey)], status: 'archived' });
+  }
+  const inv = data(await call('create_sales_invoice', { customerNetvisorKey: customerKey, date: today, lines: [line], allowDuplicate: true }));
+  if (inv.netvisorKey) {
+    const key = Number(inv.netvisorKey);
+    await call('set_sales_invoice_status', { netvisorKeys: [key], status: 'open' });
+    const banks = data(await gw.callTool('list_company_bank_accounts', {}));
+    const iban = firstText(banks, 'IBAN');
+    const pay = await call('register_sales_payment', { invoiceNetvisorKey: key, amount: inv.total, paymentDate: today, payerName: `${PROBE} payer`, paymentMethod: iban ?? 'Käteinen', paymentMethodType: iban ? 'bankaccount' : 'alternative' });
+    if (pay.isError) notes.push('register_sales_payment refused (see the error above)');
+    const credit = data(await call('create_credit_note', { creditedInvoiceNetvisorKey: key, date: today, matchToInvoice: false, allowDuplicate: true }));
+    if (credit.netvisorKey) await call('match_credit_note', { creditNoteNetvisorKey: Number(credit.netvisorKey), invoiceNetvisorKey: key });
+  }
+  const payments = data(await gw.callTool('list_sales_payments', { unmatchedOnly: true }));
+  if (!(payments.payments ?? []).length) notes.push('match_sales_payment: no unmatched payment to match; not run');
+} else notes.push('sales changes: no probe customer or product');
+
+// Purchase invoice: a comment, and a review of one invoice that waits for review (Netvisor cannot set either back).
+const waiting = data(await gw.callTool('list_purchase_invoices', { approvalStatus: 'open' }));
+const purchaseKey = (waiting.invoices ?? [])[0]?.netvisorKey;
+if (purchaseKey) {
+  await call('comment_purchase_invoice', { netvisorKey: Number(purchaseKey), comment: `${PROBE} comment` });
+  const review = await gw.callTool('review_purchase_invoice', { netvisorKey: Number(purchaseKey), decision: 'approved' }, { caller: 'live-probe' });
+  const reviewText = review.content[0]?.text ?? '';
+  if (!review.isError) console.log(`${'review_purchase_invoice'.padEnd(28)} ok`);
+  else if (reviewText.includes('not_in_circulation')) {
+    console.log(`${'review_purchase_invoice'.padEnd(28)} refused by Netvisor: the integration user is not on the invoice's circulation (expected in a company without circulation lists)`);
+    notes.push('review_purchase_invoice: needs the integration user on the circulation list in Netvisor');
+  } else {
+    console.log(`${'review_purchase_invoice'.padEnd(28)} ERROR ${reviewText.slice(0, 160)}`);
+    failures.push('review_purchase_invoice');
+  }
+}
+notes.push('approve_purchase_invoice: not run, since Netvisor cannot set an approval for payment back');
+for (const note of notes) console.log(`note: ${note}`);
+
 console.log(failures.length ? `\nFailed: ${failures.join(', ')}` : '\nAll worked.');
 process.exit(failures.length ? 1 : 0);

@@ -506,11 +506,16 @@ export class NetvisorClient implements UpstreamClient {
 
   private transportError(method: HttpMethod, error: unknown): Error {
     if (isTimeoutError(error)) {
-      return new Error(this.redactor.redact(`Netvisor API request timed out after ${this.timeoutMs} ms (${method}).`));
+      const change =
+        method === 'GET'
+          ? ''
+          : ' The change may have been carried out in Netvisor: check it (list or get the record) before you repeat it.';
+      return new Error(this.redactor.redact(`Netvisor API request timed out after ${this.timeoutMs} ms (${method}).${change}`));
     }
     const code = (error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined) ?? undefined;
     const shown = typeof code === 'string' && SHOWN_NETWORK_CODES.has(code) ? ` (${code})` : '';
-    return new Error(this.redactor.redact(`Network error calling the Netvisor API (${method})${shown}.`), { cause: error });
+    const maybe = method === 'GET' ? '' : ' The change may have been carried out: check before you repeat it.';
+    return new Error(this.redactor.redact(`Network error calling the Netvisor API (${method})${shown}.${maybe}`), { cause: error });
   }
 }
 
@@ -525,6 +530,7 @@ export const NETVISOR_ERROR_CODES = [
   'SERVICE_ACCESS_ERROR',
   'SYSTEM_MAINTENANCE',
   'TECHNICAL_ERROR',
+  'DATA_FINALIZATION_ERROR',
 ] as const;
 export type NetvisorErrorCode = (typeof NETVISOR_ERROR_CODES)[number];
 
@@ -541,7 +547,9 @@ export type NetvisorFailureReason =
   | 'already_exists'
   | 'xml_invalid'
   | 'vat_missing'
-  | 'account_not_found';
+  | 'account_not_found'
+  | 'not_in_circulation'
+  | 'other_customer';
 
 const REASONS: ReadonlyArray<readonly [RegExp, NetvisorFailureReason]> = [
   [/Integration keys are not valid/i, 'keys_invalid'],
@@ -551,6 +559,8 @@ const REASONS: ReadonlyArray<readonly [RegExp, NetvisorFailureReason]> = [
   [/URI method is not valid/i, 'uri_invalid'],
   [/REQUEST_NOT_UNIQUE/, 'request_not_unique'],
   [/locked period|PERIOD_LOCK/i, 'period_locked'],
+  [/no right to factually verify|no right to (?:accept|approve)/i, 'not_in_circulation'],
+  [/belongs to the customer/i, 'other_customer'],
   [/Account not found/i, 'account_not_found'],
   [/not found/i, 'not_found'],
   [/already (?:in use|exists)|DUPLICATE_DATA/i, 'already_exists'],

@@ -235,6 +235,9 @@ const REASON_HINTS: Record<NetvisorFailureReason, string> = {
   already_exists: 'Something with the same code or name already exists in Netvisor.',
   xml_invalid: 'Netvisor could not validate the request.',
   vat_missing: 'A VAT code is missing on a line.',
+  not_in_circulation:
+    'The integration user is not a reviewer or approver of this purchase invoice in Netvisor: add the user to the invoice\'s circulation (or the circulation list) in Netvisor.',
+  other_customer: 'An order line belongs to another customer than the one given.',
 };
 
 /**

@@ -12,6 +12,7 @@ import {
   shortText,
   vatCode,
   vatPercent,
+  limitRows,
   withoutStatus,
 } from './common.js';
 import { addDays, fromCents, nvDate, nvDecimal, toCents, toNvAmount } from './values.js';
@@ -101,7 +102,8 @@ export async function voucherRows(client: UpstreamClient, input: ListVouchersInp
 
 export async function listVouchers(client: UpstreamClient, input: ListVouchersInput) {
   const vouchers = await voucherRows(client, input);
-  return { currency: 'EUR', amountsNote: 'Line amounts: debit positive, credit negative.', vouchers, count: vouchers.length };
+  const { rows, ...limit } = limitRows(vouchers, 'Narrow the dates or the accounts, or use netvisor_find_vouchers.');
+  return { currency: 'EUR', amountsNote: 'Line amounts: debit positive, credit negative.', vouchers: rows, count: rows.length, ...limit };
 }
 
 export const findVouchersShape = {
@@ -186,6 +188,14 @@ type VoucherInput = {
  * and the same line amounts refuses the call, so a repeated call does not post twice.
  */
 export async function createVoucher(client: UpstreamClient, input: VoucherInput) {
+  // Netvisor takes the voucher type by its name only; an abbreviation ("T") is turned into the name, read right before.
+  const types = (await listVoucherTypes(client)).voucherTypes as Array<{ abbreviation: string | null; name: string | null }>;
+  const wantedType = input.voucherType.trim().toLowerCase();
+  const type = types.find(t => t.name?.toLowerCase() === wantedType) ?? types.find(t => t.abbreviation?.toLowerCase() === wantedType);
+  if (!type?.name) {
+    throw new RefusedBeforeSending('unknown_voucher_type', `no voucher type named "${input.voucherType}"; see netvisor_list_voucher_types.`);
+  }
+  const voucherClass = type.name;
   if (!input.allowDuplicate) {
     const sameDay = await voucherRows(client, { fromDate: input.date, toDate: input.date });
     const wanted = input.lines.map(l => toCents(nvDecimal(l.amount))).sort().join(',');
@@ -218,7 +228,7 @@ export async function createVoucher(client: UpstreamClient, input: VoucherInput)
         el('calculationmode', input.amountsInclude ?? 'gross'),
         el('voucherdate', input.date, { format: 'ansi' }),
         el('description', input.description),
-        el('voucherclass', input.voucherType),
+        el('voucherclass', voucherClass),
         ...lines,
       ]),
     ),
@@ -247,7 +257,8 @@ export async function listAccounts(client: UpstreamClient, input: { includeInact
       active: textField(a, 'IsActive') !== '0',
     }))
     .filter(a => (input.includeGroups || a.type !== 'accountgroup') && (input.includeInactive || a.active));
-  return { defaultAccounts: field(list, 'CompanyDefaultAccounts') ?? null, accounts, count: accounts.length };
+  const { rows, ...limit } = limitRows(accounts, 'Leave out inactive accounts and account groups.', 2000);
+  return { defaultAccounts: field(list, 'CompanyDefaultAccounts') ?? null, accounts: rows, count: rows.length, ...limit };
 }
 
 export const getAccountBalancesShape = {
@@ -346,3 +357,11 @@ export async function listPaymentTerms(client: UpstreamClient) {
 }
 
 export { addDays, withoutStatus };
+
+/**
+ * The company's own bank accounts (getbankaccounts.nv), for the payment method of a received payment
+ * (netvisor_register_sales_payment with a bank account) and to see which ledger account each one uses.
+ */
+export async function listCompanyBankAccounts(client: UpstreamClient) {
+  return withoutStatus(await client.get('getbankaccounts.nv'));
+}

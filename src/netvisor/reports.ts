@@ -4,7 +4,7 @@ import { isoDate, RefusedBeforeSending } from './common.js';
 import { accountingPeriods, periodAround, voucherRows } from './ledger.js';
 import { purchaseInvoiceDetails, listPurchaseInvoiceRows } from './purchases.js';
 import { listSalesInvoiceRows, type SalesInvoiceRow } from './sales.js';
-import { addDays, addMonths, daysBetween, fromCents, monthsBetween, toCents, todayInFinland } from './values.js';
+import { addDays, addMonths, daysBetween, fromCents, toCents, todayInFinland } from './values.js';
 
 /**
  * Overviews that answer everyday questions in one call, in a fixed form (outputSchema): amounts as decimal strings
@@ -235,7 +235,7 @@ export const profitAndLossShape = {
   compare: z
     .boolean()
     .optional()
-    .describe('Compare with the same months of the previous fiscal period (default true). Fiscal periods can be up to 18 months.'),
+    .describe('Compare with the same calendar period a year earlier (default true).'),
 };
 
 const pnlTotals = z.strictObject({
@@ -250,7 +250,7 @@ const pnlTotals = z.strictObject({
 export const profitAndLossOutputShape = {
   currency: z.literal('EUR'),
   period: z.strictObject({ from: date, to: date }),
-  comparison: z.strictObject({ from: date, to: date }).nullable().describe('The same months of the previous fiscal period, or null.'),
+  comparison: z.strictObject({ from: date, to: date }).nullable().describe('The same calendar period a year earlier, or null.'),
   fiscalPeriod: z.strictObject({ from: date.nullable(), to: date.nullable() }).nullable(),
   grouping: z.string().describe('How accounts are grouped.'),
   totals: pnlTotals,
@@ -310,15 +310,16 @@ export async function profitAndLoss(client: UpstreamClient, input: { fromDate?: 
   const today = todayInFinland();
   const { periods } = await accountingPeriods(client);
   const to = input.toDate ?? today;
-  const { current, previous } = periodAround(periods, input.fromDate ?? to);
+  const { current } = periodAround(periods, input.fromDate ?? to);
   const from = input.fromDate ?? current?.begin ?? `${to.slice(0, 4)}-01-01`;
   if (to < from) throw new RefusedBeforeSending('invalid_range', 'toDate is before fromDate.');
   if (daysBetween(from, to) > 560) throw new RefusedBeforeSending('invalid_range', 'the period may be at most 18 months.');
 
   let comparison: { from: string; to: string } | null = null;
-  if (input.compare !== false && current?.begin && previous?.begin) {
-    // The same months of the previous fiscal period: shifted back by that period's length in months, whatever it is.
-    const shift = monthsBetween(previous.begin, current.begin);
+  if (input.compare !== false) {
+    // The same calendar period a year earlier, also when the previous fiscal period was longer or shorter than 12
+    // months: January-February is compared with January-February, not with the first months of an 18-month period.
+    const shift = 12;
     const cFrom = addMonths(from, -shift);
     let cTo = addMonths(to, -shift);
     if (isMonthEnd(to)) cTo = addDays(addMonths(addDays(to, 1), -shift), -1);

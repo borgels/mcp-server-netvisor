@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.0
+
+Every change tool has now been run against Netvisor's test environment, and
+what that showed is fixed.
+
+- `create_credit_note` refuses the same credit twice (same customer, day and
+  total, unless `allowDuplicate`). When the credit note is created but the
+  match to the invoice fails, the answer has its key and says to match it with
+  `match_credit_note`, not to create it again.
+- `update_vendor`: tried with a vendor that has a bank account; changing the
+  comment, the address and the name, or emptying a field, leaves the bank
+  accounts as they are. `create_vendor` now requires the address, post code,
+  city, country and Business ID, as Netvisor does.
+- `set_sales_invoice_status` is labelled `invoice.issue` and
+  `payment.register`: "open" books an unsent invoice without sending it, and
+  "paid" and "creditloss" close the receivable. `create_credit_note` also
+  carries `payment.register`.
+- `invoice_sales_orders` sends the customer's key and each line's delivery
+  date, as Netvisor requires, and returns the keys of the new (unsent)
+  invoices.
+- `create_sales_order` uses the customer's or the company's default payment
+  term, as `create_sales_invoice` does.
+- `register_sales_payment` sends the payment date as salespayment.dtd wants
+  it.
+- `create_voucher` takes the voucher type by name or abbreviation; Netvisor
+  takes only the name.
+- The status of an invoice or order is read from its `status` attribute, not
+  from the label in the interface language.
+- Lists stop at 500 rows (accounts at 2000) and say so with `truncated` and a
+  note on how to get the rest; key lists in a query are split by length.
+- A timeout or network error on a change says that it may have been carried
+  out and should be checked before it is repeated.
+- `profit_and_loss` compares with the same calendar period a year earlier.
+- New lookups: `list_product_groups` and `list_company_bank_accounts` (the
+  payment methods for `register_sales_payment`).
+- New failure reasons: `not_in_circulation` (the integration user is not on
+  the purchase invoice's circulation list) and `other_customer`.
+- `scripts/live-probe.ts` runs every change tool once and sets it back where
+  Netvisor allows.
+
 ## 0.1.0
 
 First version, built on the server template 0.8.1 (its own history below).
